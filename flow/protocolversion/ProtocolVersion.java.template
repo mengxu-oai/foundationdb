@@ -27,6 +27,8 @@ class ProtocolVersion implements Comparable<ProtocolVersion> {
 		new ProtocolVersion(0x0FDB00B074000000L);
 	public static final ProtocolVersion protocolVersionEightZero =
 		new ProtocolVersion(0x0FDB00B080000000L);
+	public static final ProtocolVersion protocolVersionNineZero =
+		new ProtocolVersion(0x0FDB00B090000000L);
 
 	public static final List<ProtocolVersion> supportedVersions = Arrays.asList(
 			protocolVersionSixThree,
@@ -38,7 +40,7 @@ class ProtocolVersion implements Comparable<ProtocolVersion> {
 			protocolVersionSevenThree,
 			protocolVersionSevenFour,
 			protocolVersionEightZero,
-	);
+			protocolVersionNineZero);
 
 	private static final long compatibleProtocolVersionMask = 0xFFFFFFFFFFFF0000L;
 	private final long protocolVersion;
