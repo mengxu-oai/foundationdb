@@ -1429,7 +1429,7 @@ AsyncResult<std::string> getLayerStatus(Reference<ReadYourWritesTransaction> tr,
 		std::vector<KeyBackedTag> backupTags = co_await getAllBackupTags(tr, snapshot);
 		std::vector<Future<Optional<Version>>> tagLastRestorableVersions;
 		std::vector<Future<EBackupState>> tagStates;
-		std::vector<Future<Reference<IBackupContainer>>> tagContainers;
+		std::vector<Future<Optional<Value>>> tagContainerValues;
 		std::vector<Future<int64_t>> tagRangeBytes;
 		std::vector<Future<int64_t>> tagLogBytes;
 		Future<Optional<Value>> fBackupPaused = tr->get(fba.taskBucket->getPauseKey(), snapshot);
@@ -1446,38 +1446,12 @@ AsyncResult<std::string> getLayerStatus(Reference<ReadYourWritesTransaction> tr,
 			tagStates.push_back(config.stateEnum().getOrThrow(tr, snapshot));
 			tagRangeBytes.push_back(config.rangeBytesWritten().getD(tr, snapshot, 0));
 			tagLogBytes.push_back(config.logBytesWritten().getD(tr, snapshot, 0));
-			tagContainers.push_back(config.backupContainer().getOrThrow(tr, snapshot));
+			tagContainerValues.push_back(tr->get(config.backupContainer().key, snapshot));
 			tagLastRestorableVersions.push_back(fba.getLastRestorable(tr, StringRef(tag->tagName), snapshot));
 		}
 
-		co_await (waitForAll(tagLastRestorableVersions) && waitForAll(tagStates) && waitForAll(tagContainers) &&
+		co_await (waitForAll(tagLastRestorableVersions) && waitForAll(tagStates) && waitForAll(tagContainerValues) &&
 		          waitForAll(tagRangeBytes) && waitForAll(tagLogBytes) && success(fBackupPaused));
-
-		std::vector<Future<Void>> encryptionSetupResults;
-		std::vector<int> encryptionContainerIndices;
-
-		for (int i = 0; i < tagContainers.size(); i++) {
-			if (tagContainers[i].get()->getEncryptionKeyFileName().present()) {
-				encryptionSetupResults.push_back(tagContainers[i].get()->encryptionSetupComplete());
-				encryptionContainerIndices.push_back(i);
-			}
-		}
-		co_await waitForAllReady(encryptionSetupResults);
-		json_spirit::mArray keysArr;
-		std::unordered_set<std::string> seenKeyPaths;
-		for (int j = 0; j < encryptionContainerIndices.size() && j < 1e6; j++) {
-			int i = encryptionContainerIndices[j];
-			std::string keyPath = tagContainers[i].get()->getEncryptionKeyFileName().get();
-
-			if (!seenKeyPaths.contains(keyPath)) {
-				seenKeyPaths.insert(keyPath);
-				json_spirit::mObject keyObj;
-				keyObj["path"] = tagContainers[i].get()->getEncryptionKeyFileName().get();
-				keyObj["success"] = !encryptionSetupResults[j].isError();
-				keysArr.push_back(keyObj);
-			}
-		}
-		o.create("encryption_keys") = keysArr;
 
 		JSONDoc tagsRoot = layerRoot.subDoc("tags");
 		layerRoot.create("tags.timestamp") = now();
@@ -1485,17 +1459,59 @@ AsyncResult<std::string> getLayerStatus(Reference<ReadYourWritesTransaction> tr,
 		    fBackupPaused.get().present() ? 0 : CLIENT_KNOBS->BACKUP_TASKS_PER_AGENT;
 		layerRoot.create("paused.$latest") = fBackupPaused.get().present();
 
-		int j = 0;
-		for (const KeyBackedTag& eachTag : backupTags) {
-			EBackupState status = tagStates[j].get();
+		std::vector<Future<Void>> encryptionSetupResults;
+		std::vector<std::string> encryptionKeyPaths;
+
+		for (int i = 0; i < backupTags.size(); i++) {
+			std::string url;
+			Optional<std::string> encryptionKeyFileName;
+			Error error;
+			try {
+				if (!tagContainerValues[i].get().present()) {
+					throw key_not_found();
+				}
+				const Value& value = tagContainerValues[i].get().get();
+				Tuple t = Tuple::unpack(value);
+				ASSERT(t.size() >= 1);
+				url = t.getString(0).toString();
+				if (t.size() > 1 && !t.getString(1).empty()) {
+					encryptionKeyFileName = t.getString(1).toString();
+				}
+				// This tag's status needs only the URL and key file name parsed above. Opening the container via
+				// unpack() checks that both are usable:
+				//
+				// - The URL must be valid, or we throw here and the tag reports "error". Validity can depend on this
+				//   agent's knobs (e.g. HTTP_REQUEST_AWS_V4_HEADER for aws v4 signing).
+				//
+				// - For an encrypted backup, this attempts to read the key file. The result goes in this agent's
+				//   "encryption_keys".
+				//
+				// Finished backups are opened too: we're not concerned about a saved backup URL being invalid, because
+				// that's something that should never happen.
+				Reference<IBackupContainer> bc = TupleCodec<Reference<IBackupContainer>>::unpack(value);
+				if (encryptionKeyFileName.present()) {
+					encryptionSetupResults.push_back(bc->encryptionSetupComplete());
+					encryptionKeyPaths.push_back(encryptionKeyFileName.get());
+				}
+			} catch (Error& e) {
+				if (e.code() == error_code_actor_cancelled) {
+					throw;
+				}
+				error = e;
+			}
+
+			EBackupState status = tagStates[i].get();
 			const char* statusText = fba.getStateText(status);
 
 			// The object for this backup tag inside this instance's subdocument
-			JSONDoc tagRoot = tagsRoot.subDoc(eachTag.tagName).subDoc("$latest");
-			tagRoot.create("current_container") = tagContainers[j].get()->getURL();
+			JSONDoc tagRoot = tagsRoot.subDoc(backupTags[i].tagName).subDoc("$latest");
+			tagRoot.create("current_container") = url;
 			tagRoot.create("current_status") = statusText;
-			if (tagLastRestorableVersions[j].get().present()) {
-				Version last_restorable_version = tagLastRestorableVersions[j].get().get();
+			if (error.isValid()) {
+				tagRoot.create("error") = error.what();
+			}
+			if (tagLastRestorableVersions[i].get().present()) {
+				Version last_restorable_version = tagLastRestorableVersions[i].get().get();
 				double last_restorable_seconds_behind =
 				    ((double)readVer - last_restorable_version) / CLIENT_KNOBS->CORE_VERSIONSPERSECOND;
 				tagRoot.create("last_restorable_version") = last_restorable_version;
@@ -1504,16 +1520,30 @@ AsyncResult<std::string> getLayerStatus(Reference<ReadYourWritesTransaction> tr,
 			tagRoot.create("running_backup") =
 			    (status == EBackupState::STATE_RUNNING_DIFFERENTIAL || status == EBackupState::STATE_RUNNING);
 			tagRoot.create("running_backup_is_restorable") = (status == EBackupState::STATE_RUNNING_DIFFERENTIAL);
-			tagRoot.create("range_bytes_written") = tagRangeBytes[j].get();
-			tagRoot.create("mutation_log_bytes_written") = tagLogBytes[j].get();
-			tagRoot.create("mutation_stream_id") = backupTagUids[j].toString();
-			tagRoot.create("file_level_encryption") =
-			    tagContainers[j].get()->getEncryptionKeyFileName().present() ? true : false;
-			if (tagContainers[j].get()->getEncryptionKeyFileName().present()) {
-				tagRoot.create("encryption_key_file") = tagContainers[j].get()->getEncryptionKeyFileName().get();
+			tagRoot.create("range_bytes_written") = tagRangeBytes[i].get();
+			tagRoot.create("mutation_log_bytes_written") = tagLogBytes[i].get();
+			tagRoot.create("mutation_stream_id") = backupTagUids[i].toString();
+			tagRoot.create("file_level_encryption") = encryptionKeyFileName.present();
+			if (encryptionKeyFileName.present()) {
+				tagRoot.create("encryption_key_file") = encryptionKeyFileName.get();
 			}
-			j++;
 		}
+
+		co_await waitForAllReady(encryptionSetupResults);
+		json_spirit::mArray keysArr;
+		std::unordered_set<std::string> seenKeyPaths;
+		for (int j = 0; j < encryptionKeyPaths.size() && j < 1e6; j++) {
+			const std::string& keyPath = encryptionKeyPaths[j];
+
+			if (!seenKeyPaths.contains(keyPath)) {
+				seenKeyPaths.insert(keyPath);
+				json_spirit::mObject keyObj;
+				keyObj["path"] = keyPath;
+				keyObj["success"] = !encryptionSetupResults[j].isError();
+				keysArr.push_back(keyObj);
+			}
+		}
+		o.create("encryption_keys") = keysArr;
 	} else if (exe == ProgramExe::DR_AGENT) {
 		DatabaseBackupAgent dba;
 		auto tr2 = makeReference<ReadYourWritesTransaction>(dest);
@@ -2531,16 +2561,16 @@ std::pair<Version, Version> getMaxMinRestorableVersions(const BackupDescription&
 // If restoreVersion is invalidVersion or latestVersion, use the maximum or minimum restorable version respectively for
 // selected key ranges. If restoreTimestamp is specified, any specified restoreVersion will be overridden to the version
 // resolved to that timestamp.
-Future<Void> queryBackup(const char* name,
-                         std::string destinationContainer,
-                         Optional<std::string> proxy,
-                         Standalone<VectorRef<KeyRangeRef>> keyRangesFilter,
-                         Version restoreVersion,
-                         Version snapshotVersion,
-                         std::string originalClusterFile,
-                         std::string restoreTimestamp,
-                         Verbose verbose,
-                         Optional<Database> cx) {
+Future<int> queryBackup(const char* name,
+                        std::string destinationContainer,
+                        Optional<std::string> proxy,
+                        Standalone<VectorRef<KeyRangeRef>> keyRangesFilter,
+                        Version restoreVersion,
+                        Version snapshotVersion,
+                        std::string originalClusterFile,
+                        std::string restoreTimestamp,
+                        Verbose verbose,
+                        Optional<Database> cx) {
 	UID operationId = deterministicRandom()->randomUniqueID();
 	JsonBuilderObject result;
 	std::string errorMessage;
@@ -2556,37 +2586,38 @@ Future<Void> queryBackup(const char* name,
 	    .detail("RestoreTimestamp", restoreTimestamp)
 	    .detail("BackupClusterFile", originalClusterFile);
 
-	// Resolve restoreTimestamp if given
-	if (!restoreTimestamp.empty()) {
-		if (originalClusterFile.empty()) {
-			reportBackupQueryError(
-			    operationId,
-			    result,
-			    format("a cluster file must be given in order to resolve restore target timestamp '%s'",
-			           restoreTimestamp.c_str()));
-			co_return;
-		}
-
-		if (!fileExists(originalClusterFile)) {
-			reportBackupQueryError(operationId,
-			                       result,
-			                       format("The specified original source database cluster file '%s' does not exist\n",
-			                              originalClusterFile.c_str()));
-			co_return;
-		}
-
-		Database origDb = Database::createDatabase(originalClusterFile, ApiVersion::LATEST_VERSION);
-		Version v = co_await timeKeeperVersionFromDatetime(restoreTimestamp, origDb);
-		result["restore_timestamp"] = restoreTimestamp;
-		result["restore_timestamp_resolved_version"] = v;
-		restoreVersion = v;
-	}
-
 	int64_t totalRangeFilesSize = 0;
 	int64_t totalLogFilesSize = 0;
 	JsonBuilderArray rangeFilesJson;
 	JsonBuilderArray logFilesJson;
 	try {
+		// Resolve restoreTimestamp if given
+		if (!restoreTimestamp.empty()) {
+			if (originalClusterFile.empty()) {
+				reportBackupQueryError(
+				    operationId,
+				    result,
+				    format("a cluster file must be given in order to resolve restore target timestamp '%s'",
+				           restoreTimestamp.c_str()));
+				co_return FDB_EXIT_ERROR;
+			}
+
+			if (!fileExists(originalClusterFile)) {
+				reportBackupQueryError(
+				    operationId,
+				    result,
+				    format("The specified original source database cluster file '%s' does not exist\n",
+				           originalClusterFile.c_str()));
+				co_return FDB_EXIT_ERROR;
+			}
+
+			Database origDb = Database::createDatabase(originalClusterFile, ApiVersion::LATEST_VERSION);
+			Version v = co_await timeKeeperVersionFromDatetime(restoreTimestamp, origDb);
+			result["restore_timestamp"] = restoreTimestamp;
+			result["restore_timestamp_resolved_version"] = v;
+			restoreVersion = v;
+		}
+
 		Reference<IBackupContainer> bc = openBackupContainer(name, destinationContainer, proxy, {}, 0);
 		BackupDescription desc = co_await bc->describeBackup();
 		// Use continuous log end version for the maximum restorable version for the key ranges when a restorable
@@ -2609,7 +2640,7 @@ Future<Void> queryBackup(const char* name,
 			                       result,
 			                       errorMessage =
 			                           format("the specified restorable version %lld is not valid", restoreVersion));
-			co_return;
+			co_return FDB_EXIT_ERROR;
 		}
 
 		Optional<RestorableFileSet> fileSet;
@@ -2657,7 +2688,7 @@ Future<Void> queryBackup(const char* name,
 				    result,
 				    format("no restorable files set found for specified key ranges from snapshotVersion %lld",
 				           snapshotVersion));
-				co_return;
+				co_return FDB_EXIT_ERROR;
 			}
 
 			// We only need to know all the mutation logs from `snapshotVersion` to `restoreVersion`.
@@ -2700,12 +2731,12 @@ Future<Void> queryBackup(const char* name,
 			    .detail("LogFilesBytes", totalLogFilesSize);
 		} else if (snapshotVersion == invalidVersion) {
 			reportBackupQueryError(operationId, result, "no restorable files set found for specified key ranges");
-			co_return;
+			co_return FDB_EXIT_ERROR;
 		}
 
 	} catch (Error& e) {
 		reportBackupQueryError(operationId, result, e.what());
-		co_return;
+		co_return FDB_EXIT_ERROR;
 	}
 
 	result["total_range_files_size"] = totalRangeFilesSize;
@@ -2717,6 +2748,7 @@ Future<Void> queryBackup(const char* name,
 	}
 
 	printf("%s\n", result.getJson().c_str());
+	co_return FDB_EXIT_SUCCESS;
 }
 
 Future<Void> listBackup(std::string baseUrl, Optional<std::string> proxy) {
@@ -3133,7 +3165,11 @@ constexpr CSimpleOpt::SOption END_MARKER = SO_END_OF_OPTIONS;
  *
  * This function is used to reorder and validate command-line arguments.
  */
-static bool processOption(int argc, char* argv[], int& i, std::vector<char*>& options) {
+static bool processOption(int argc,
+                          char* argv[],
+                          int& i,
+                          std::vector<char*>& options,
+                          const CSimpleOpt::SOption* preferred = nullptr) {
 	std::string_view option = argv[i];
 
 	options.emplace_back(argv[i]);
@@ -3143,7 +3179,14 @@ static bool processOption(int argc, char* argv[], int& i, std::vector<char*>& op
 		option = option.substr(0, equalPos);
 	}
 
-	for (auto* opt : allOptionArrays) {
+	// The first table that knows the name decides whether it takes a value.
+	std::vector<const CSimpleOpt::SOption*> tables;
+	if (preferred) {
+		tables.push_back(preferred);
+	}
+	tables.insert(tables.end(), std::begin(allOptionArrays), std::end(allOptionArrays));
+
+	for (auto* opt : tables) {
 		for (int j = 0; opt[j].nId != END_MARKER.nId; ++j) {
 			const char* knownOpt = opt[j].pszArg;
 			size_t knownOptLen = strlen(knownOpt);
@@ -3187,14 +3230,21 @@ static bool reorderArguments(int argc, char* argv[], int& newArgC, char**& newAr
 
 	parameters.push_back(argv[0]); // program name
 	auto isOptions = [](const char* arg) -> bool { return arg && *arg == '-'; };
+	// The top-level table makes -v/--version a flag, but after an fdbrestore subcommand they carry the restore
+	// version, so look options up in the restore table first once one is seen.
+	const CSimpleOpt::SOption* preferred = nullptr;
 
 	for (int i = 1; i < argc; ++i) {
 		char* arg = argv[i];
 
 		if (isOptions(arg)) {
-			if (!processOption(argc, argv, i, options))
+			if (!processOption(argc, argv, i, options, preferred))
 				return false;
 		} else {
+			if (parameters.size() == 1 && getProgramType(argv[0]) == ProgramExe::RESTORE &&
+			    getRestoreType(arg) != RestoreType::UNKNOWN) {
+				preferred = g_rgRestoreOptions;
+			}
 			parameters.emplace_back(arg);
 		}
 	}
@@ -4141,9 +4191,12 @@ int main(int argc, char* argv[]) {
 		if (restoreUserKeys) {
 			backupKeys.push_back_deep(backupKeys.arena(), normalKeys);
 		} else if (restoreSystemKeys) {
-			for (const auto& r : getSystemBackupRanges()) {
-				backupKeys.push_back_deep(backupKeys.arena(), r);
-			}
+			// The ranges this selected belonged to tenants and blob granules, both since removed (#12583,
+			// #12435), so it can only produce an empty range list and trip the assert in runRestore.
+			fprintf(stderr,
+			        "ERROR: --system-metadata selects no key ranges in this version: the tenant and blob granule "
+			        "system ranges it covered have been removed. Use --user-data, or name ranges with -k.\n");
+			return FDB_EXIT_ERROR;
 		}
 
 		switch (programExe) {
@@ -4281,16 +4334,16 @@ int main(int argc, char* argv[]) {
 
 			case BackupType::QUERY:
 				initTraceFile();
-				f = stopAfter(queryBackup(newArgV[0],
-				                          destinationContainer,
-				                          proxy,
-				                          backupKeysFilter,
-				                          restoreVersion,
-				                          snapshotVersion,
-				                          clusterFile,
-				                          restoreTimestamp,
-				                          Verbose{ !quietDisplay },
-				                          db));
+				fstatus = stopAfter(queryBackup(newArgV[0],
+				                                destinationContainer,
+				                                proxy,
+				                                backupKeysFilter,
+				                                restoreVersion,
+				                                snapshotVersion,
+				                                clusterFile,
+				                                restoreTimestamp,
+				                                Verbose{ !quietDisplay },
+				                                db));
 				break;
 
 			case BackupType::DUMP:
@@ -4434,8 +4487,8 @@ int main(int argc, char* argv[]) {
 			status = FDB_EXIT_ERROR;
 		}
 
-		if (fstatus.isValid() && fstatus.isReady() && !fstatus.isError() && fstatus.get().present()) {
-			status = fstatus.get().get();
+		if (fstatus.isValid() && fstatus.isReady() && !fstatus.isError()) {
+			status = fstatus.get().orDefault(FDB_EXIT_ERROR);
 		}
 
 #ifdef ALLOC_INSTRUMENTATION
@@ -4718,6 +4771,24 @@ int main() {
 	                               true,
 	                               g_rgBackupQueryOptions,
 	                               1);
+
+	printf("\n6c) Restore version option Tests:\n");
+	allPassed &= testOptionParsing({ "fdbrestore", "start", "-v", "123", "-w" },
+	                               { "start", "-v", "123", "-w" },
+	                               true,
+	                               "6c.1 Restore -v takes the restore version",
+	                               true,
+	                               g_rgRestoreOptions,
+	                               1);
+	allPassed &= testOptionParsing({ "fdbrestore", "start", "--version", "123" },
+	                               { "start", "--version", "123" },
+	                               true,
+	                               "6c.2 Restore --version takes the restore version",
+	                               true,
+	                               g_rgRestoreOptions,
+	                               1);
+	allPassed &=
+	    testOptionParsing({ "fdbrestore", "--version" }, { "--version" }, true, "6c.3 fdbrestore --version flag");
 
 	printf("\n7) Error Tests:\n");
 	allPassed &= testOptionParsing({ "fdbbackup", "start", "--unknown-option" }, {}, false, "7.1 Unknown option");
