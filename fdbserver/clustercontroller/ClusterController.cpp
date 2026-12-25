@@ -29,7 +29,7 @@
 
 #include "fdbclient/ClientBooleanParams.h"
 #include "fdbclient/FDBTypes.h"
-#include "NativeCdcInternal.h"
+#include "fdbserver/core/NativeCdcMetadata.h"
 #include "fdbclient/SystemData.h"
 #include "fdbclient/DatabaseContext.h"
 #include "fdbrpc/FailureMonitor.h"
@@ -40,11 +40,12 @@
 #include "flow/ActorCollection.h"
 #include "flow/BooleanParam.h"
 #include "fdbclient/ClusterConnectionMemoryRecord.h"
-#include "fdbclient/NativeAPI.actor.h"
+#include "fdbclient/NativeAPI.h"
 #include "fdbserver/core/BackupInterface.h"
 #include "fdbserver/core/CoordinatedState.h"
 #include "fdbserver/core/CoordinationInterface.h" // copy constructors for ServerCoordinators class
 #include "fdbserver/clustercontroller/ClusterController.h"
+#include "fdbserver/clustercontroller/NativeCdcProxyBalancer.h"
 #include "ClusterController.h"
 #include "ClusterRecovery.h"
 #include "fdbserver/core/DataDistributorInterface.h"
@@ -131,10 +132,20 @@ ClusterControllerData::ClusterControllerData(ClusterControllerFullInterface cons
 
 	specialCounter(clusterControllerMetrics, "ClientCount", [this]() { return db.clientCount; });
 	clusterHealthWorkerEventProvider->setCoordinators(coordinators);
-	updateClusterHealthMonitorInputs();
+	clusterHealthWorkerEventProvider->setInputRefresher([this]() {
+		if (clusterHealthMonitorInputsStale) {
+			rebuildClusterHealthMonitorInputs();
+		}
+	});
 }
 
 void ClusterControllerData::updateClusterHealthMonitorInputs() {
+	// Must stay O(1): a newly elected cluster controller can handle all its queued worker registrations in one task.
+	clusterHealthMonitorInputsStale = true;
+}
+
+void ClusterControllerData::rebuildClusterHealthMonitorInputs() {
+	clusterHealthMonitorInputsStale = false;
 	std::vector<WorkerDetails> workers;
 	workers.reserve(id_worker.size());
 	for (auto const& [processId, workerInfo] : id_worker) {
@@ -581,6 +592,7 @@ Future<Void> monitorAndRecruitLogRouters(ClusterControllerData* self) {
 
 Future<std::vector<int>> monitorCDCProxies(std::vector<CDCProxyInterface> const& cdcProxies) {
 	std::vector<Future<Void>> failures;
+	failures.reserve(cdcProxies.size());
 	for (const auto& proxy : cdcProxies) {
 		failures.push_back(
 		    waitFailureClient(proxy.waitFailure,
@@ -1105,12 +1117,52 @@ std::map<Optional<Standalone<StringRef>>, int> getColocCounts(
 	return counts;
 }
 
+static bool singletonRecruitmentReady(const ClusterControllerData* self) {
+	const auto& dbInfo = self->db.serverInfo->get();
+	return self->masterProcessId.present() && self->masterProcessId == dbInfo.master.locality.processId() &&
+	       dbInfo.recoveryState >= RecoveryState::ACCEPTING_COMMITS;
+}
+
+void processRegisteredSingletons(ClusterControllerData* self,
+                                 WorkerInterface const& worker,
+                                 Optional<DataDistributorInterface> const& distributorInterf,
+                                 Optional<RatekeeperInterface> const& ratekeeperInterf,
+                                 Optional<ConsistencyScanInterface> const& consistencyScanInterf);
+
 // Checks if there exists a better process for each singleton (e.g. DD) compared
 // to the process it is currently on.
 // When adding new singletons, just follow the ratekeeper/data distributor examples.
 void checkBetterSingletons(ClusterControllerData* self) {
-	if (!self->masterProcessId.present() ||
-	    self->db.serverInfo->get().recoveryState < RecoveryState::ACCEPTING_COMMITS) {
+	if (!singletonRecruitmentReady(self)) {
+		return;
+	}
+
+	// Reconsider deferred cross-DC registrations before recruitment can fail for lack of a candidate.
+	// Replaying same-DC registrations could instead replace the current singleton with an older one.
+	std::vector<WorkerInterface> deferredWorkers;
+	for (const auto& [processId, workerInfo] : self->id_worker) {
+		if (workerInfo.verified && workerInfo.details.interf.locality.dcId() != self->clusterControllerDcId &&
+		    (workerInfo.distributorInterf.present() || workerInfo.ratekeeperInterf.present() ||
+		     workerInfo.consistencyScanInterf.present())) {
+			deferredWorkers.push_back(workerInfo.details.interf);
+		}
+	}
+	for (const auto& worker : deferredWorkers) {
+		if (!singletonRecruitmentReady(self)) {
+			return;
+		}
+		auto workerInfo = self->id_worker.find(worker.locality.processId());
+		if (workerInfo == self->id_worker.end() || !workerInfo->second.verified ||
+		    workerInfo->second.details.interf.id() != worker.id()) {
+			continue;
+		}
+		// Halts may run callbacks, so do not retain references to worker state across reconciliation.
+		auto distributor = workerInfo->second.distributorInterf;
+		auto ratekeeper = workerInfo->second.ratekeeperInterf;
+		auto consistencyScan = workerInfo->second.consistencyScanInterf;
+		processRegisteredSingletons(self, worker, distributor, ratekeeper, consistencyScan);
+	}
+	if (!singletonRecruitmentReady(self)) {
 		return;
 	}
 
@@ -1304,12 +1356,6 @@ void removeFailedWorker(WorkerInterface const& worker, ClusterControllerData* cl
 	cluster->updateWorkerList.set(worker.locality.processId(), Optional<ProcessData>());
 }
 
-void processRegisteredSingletons(ClusterControllerData* self,
-                                 WorkerInterface const& worker,
-                                 Optional<DataDistributorInterface> const& distributorInterf,
-                                 Optional<RatekeeperInterface> const& ratekeeperInterf,
-                                 Optional<ConsistencyScanInterface> const& consistencyScanInterf);
-
 Future<Void> workerAvailabilityWatch(WorkerInterface worker,
                                      ProcessClass startingClass,
                                      ClusterControllerData* cluster) {
@@ -1444,6 +1490,14 @@ void clusterRegisterMaster(ClusterControllerData* self, RegisterMasterRequest co
 	}
 
 	if (req.recoveryState == RecoveryState::FULLY_RECOVERED) {
+		// Retaining old role advertisements must not interrupt an otherwise completed recovery.
+		if (!req.logSystemConfig.oldTLogs.empty()) {
+			TraceEvent(SevError, "FullyRecoveredWithOldTLogs", self->id)
+			    .detail("MasterId", req.id)
+			    .detail("RecoveryCount", req.recoveryCount)
+			    .detail("OldLogGenerations", req.logSystemConfig.oldTLogs.size());
+		}
+		ASSERT_WE_THINK(req.logSystemConfig.oldTLogs.empty());
 		self->db.unfinishedRecoveries = 0;
 	}
 
@@ -1559,9 +1613,21 @@ void haltRegisteringOrCurrentSingleton(ClusterControllerData* self,
 	const std::string roleName = currSingleton.getRole().roleName;
 	const std::string roleAbbr = currSingleton.getRole().abbreviation;
 
+	const bool recruitmentConflict = recruitingID.present() && recruitingID.get() != registeringID;
+	const bool wrongDatacenter = self->clusterControllerDcId != worker.locality.dcId();
+	if (wrongDatacenter && !recruitmentConflict && !singletonRecruitmentReady(self)) {
+		// An elected controller may briefly be outside the primary DC. Keep existing services alive until
+		// its current master is accepting commits; retain this registration without publishing it.
+		TraceEvent(("CCDeferRegistering" + roleName).c_str(), self->id)
+		    .detail(roleAbbr + "ID", registeringID)
+		    .detail("DcID", printable(self->clusterControllerDcId))
+		    .detail("ReqDcID", printable(worker.locality.dcId()))
+		    .detail("RecoveryState", (int)self->db.serverInfo->get().recoveryState);
+		return;
+	}
+
 	// halt the requesting singleton if it isn't the one currently being recruited
-	if ((recruitingID.present() && recruitingID.get() != registeringID) ||
-	    self->clusterControllerDcId != worker.locality.dcId()) {
+	if (recruitmentConflict || wrongDatacenter) {
 		TraceEvent(("CCHaltRegistering" + roleName).c_str(), self->id)
 		    .detail(roleAbbr + "ID", registeringID)
 		    .detail("DcID", printable(self->clusterControllerDcId))
@@ -1583,6 +1649,7 @@ void haltRegisteringOrCurrentSingleton(ClusterControllerData* self,
 		// set the curr singleton if it doesn't exist or its different from the requesting one
 		if (!currSingleton.isPresent() || currSingleton.getInterface().id() != registeringID) {
 			registeringSingleton.setInterfaceToDbInfo(*self);
+			self->updateClusterHealthMonitorInputs();
 		}
 	}
 }
@@ -2170,6 +2237,13 @@ Future<Void> monitorStorageMetadata(ClusterControllerData* self) {
 	}
 }
 
+VersionHistory globalConfigHistoryForProtocolChange(ValueRef globalConfigVersion) {
+	BinaryReader versionReader(globalConfigVersion, Unversioned());
+	Version committedVersion;
+	versionReader >> committedVersion;
+	return VersionHistory(bigEndian64(committedVersion));
+}
+
 // Monitors the global configuration version key for changes. When changes are
 // made, the global configuration history is read and any updates are sent to
 // all processes in the system by updating the ClientDBInfo object. The
@@ -2199,17 +2273,17 @@ Future<Void> monitorGlobalConfig(ClusterControllerData::DBInfo* db) {
 					clientInfo.history.clear();
 
 					for (const auto& kv : globalConfigHistory) {
-						ObjectReader reader(kv.value.begin(), IncludeVersion());
+						ObjectReader reader(kv.value, IncludeVersion());
 						if (reader.protocolVersion() != g_network->protocolVersion() || buggify(0.01)) {
 							// If the protocol version has changed, the
 							// GlobalConfig actor should refresh its view by
 							// reading the entire global configuration key
-							// range.  Setting the version to the max int64_t
-							// will always cause the global configuration
-							// updater to refresh its view of the configuration
-							// keyspace.
+							// range. Preserve the actual committed version so
+							// refresh waits for a GRV proxy that has observed
+							// this configuration change.
 							clientInfo.history.clear();
-							clientInfo.history.emplace_back(std::numeric_limits<Version>::max());
+							clientInfo.history.push_back(
+							    globalConfigHistoryForProtocolChange(globalConfigVersion.get()));
 							break;
 						}
 
@@ -2425,6 +2499,58 @@ Future<Void> monitorCDCProxyAssignments(ClusterControllerData* self) {
 	}
 }
 
+Future<Void> rebalanceCDCProxyAssignments(ClusterControllerData* self) {
+	while (true) {
+		co_await delay(std::max(1.0, SERVER_KNOBS->CDC_PROXY_REBALANCE_INTERVAL));
+		if (!SERVER_KNOBS->CDC_PROXY_REBALANCE_ENABLED) {
+			TraceEvent("CDCProxyRebalanceDisabled", self->id);
+			co_return;
+		}
+		if (!self->db.recoveryData.isValid() ||
+		    self->db.serverInfo->get().recoveryState != RecoveryState::FULLY_RECOVERED ||
+		    !self->db.clientInfo->get().nativeCdcEnabled) {
+			continue;
+		}
+		const uint64_t expectedRecoveryCount = self->db.recoveryData->cstate.myDBState.recoveryCount;
+		const std::vector<CDCProxyInterface>& published = self->db.clientInfo->get().cdcProxies;
+		if (published.size() < 2 || published.size() != self->db.cdcProxies.size()) {
+			continue;
+		}
+		std::vector<UID> available;
+		available.reserve(published.size());
+		for (const auto& proxy : published) {
+			if (!containsCDCProxy(self->db.cdcProxies, proxy.id())) {
+				available.clear();
+				break;
+			}
+			available.push_back(proxy.id());
+		}
+		if (available.size() < 2) {
+			continue;
+		}
+		try {
+			const std::vector<UID> expectedProxies = available;
+			auto stillEligible = [self, expectedRecoveryCount, expectedProxies] {
+				return SERVER_KNOBS->CDC_PROXY_REBALANCE_ENABLED && self->db.recoveryData.isValid() &&
+				       self->db.recoveryData->cstate.myDBState.recoveryCount == expectedRecoveryCount &&
+				       self->db.serverInfo->get().recoveryState == RecoveryState::FULLY_RECOVERED &&
+				       self->db.clientInfo->get().nativeCdcEnabled &&
+				       self->db.cdcProxies.size() == expectedProxies.size() &&
+				       std::all_of(expectedProxies.begin(), expectedProxies.end(), [self](UID proxyId) {
+					       return containsCDCProxy(self->db.cdcProxies, proxyId);
+				       });
+			};
+			co_await rebalanceNativeCdcProxyAssignments(self->db.db, std::move(available), std::move(stillEligible));
+		} catch (Error& e) {
+			if (e.code() == error_code_actor_cancelled || e.code() == error_code_broken_promise) {
+				throw;
+			}
+			// An ambiguous commit is reconciled by the assignment monitor; the next scheduled pass may try again.
+			TraceEvent(SevWarn, "CDCProxyRebalanceError", self->id).error(e);
+		}
+	}
+}
+
 Future<Void> updatedChangingDatacenters(ClusterControllerData* self) {
 	// do not change the cluster controller until all the processes have had a chance to register
 	co_await delay(SERVER_KNOBS->WAIT_FOR_GOOD_RECRUITMENT_DELAY);
@@ -2477,6 +2603,13 @@ Future<Void> updatedChangingDatacenters(ClusterControllerData* self) {
 		}
 
 		co_await onChange;
+		// React on the next event loop turn instead of in the caller's stack. The body above updates
+		// worker priorities and completes pending worker registrations, whose continuations can draw
+		// from the deterministic generator; doing that inside whatever called desiredDcIds.set() puts
+		// those draws inside unrelated work. The recruitment determinism check is one such caller: a
+		// draw that only happens on its first pass makes the replay pick different (equally fit)
+		// workers and fail the check.
+		co_await delay(0);
 	}
 }
 
@@ -2539,10 +2672,13 @@ Future<Void> updatedChangedDatacenters(ClusterControllerData* self) {
 
 Future<Void> updateDatacenterVersionDifference(ClusterControllerData* self) {
 	double lastLogTime = 0;
+	Optional<std::tuple<DBRecoveryCount, UID, UID, UID>> lagSources;
 	while (true) {
 		self->versionDifferenceUpdated = false;
 		if (self->db.serverInfo->get().recoveryState >= RecoveryState::ACCEPTING_COMMITS &&
 		    self->db.config.usableRegions == 1) {
+			lagSources = {};
+			self->clusterHealthWorkerEventProvider->setDatacenterLag({});
 			bool oldDifferenceTooLarge = !self->versionDifferenceUpdated ||
 			                             self->datacenterVersionDifference >= SERVER_KNOBS->MAX_VERSION_DIFFERENCE;
 			self->versionDifferenceUpdated = true;
@@ -2582,12 +2718,27 @@ Future<Void> updateDatacenterVersionDifference(ClusterControllerData* self) {
 		}
 
 		if (!primaryLog.present() || !remoteLog.present() || !self->db.serverInfo->get().ratekeeper.present()) {
+			lagSources = {};
+			const bool lagExpected = self->db.config.usableRegions > 1 &&
+			                         self->db.serverInfo->get().recoveryState >= RecoveryState::ALL_LOGS_RECRUITED;
+			self->clusterHealthWorkerEventProvider->setDatacenterLag({ lagExpected, {}, 0 });
 			co_await self->db.serverInfo->onChange();
 			continue;
 		}
 
+		// Unrelated ServerDBInfo changes restart sampling. Keep a fresh reading from the same sources.
+		const auto sources = std::make_tuple(self->db.serverInfo->get().recoveryCount,
+		                                     primaryLog.get().id(),
+		                                     remoteLog.get().id(),
+		                                     self->db.serverInfo->get().ratekeeper.get().id());
+		if (!lagSources.present() || lagSources.get() != sources) {
+			lagSources = sources;
+			self->clusterHealthWorkerEventProvider->setDatacenterLag({ true, {}, 0 });
+		}
+
 		Future<Void> onChange = self->db.serverInfo->onChange();
 		while (true) {
+			const double sampleTime = now();
 			Future<TLogQueuingMetricsReply> primaryMetrics =
 			    brokenPromiseToNever(primaryLog.get().getQueuingMetrics.getReply(TLogQueuingMetricsRequest()));
 			Future<TLogQueuingMetricsReply> remoteMetrics =
@@ -2611,6 +2762,8 @@ Future<Void> updateDatacenterVersionDifference(ClusterControllerData* self) {
 				        : 0;
 				self->datacenterVersionDifference =
 				    std::max(self->dcLogServerVersionDifference, self->dcStorageServerVersionDifference);
+				self->clusterHealthWorkerEventProvider->setDatacenterLag(
+				    { true, self->datacenterVersionDifference, sampleTime });
 
 				TraceEvent("VersionDifferenceOldLarge").detail("OldDifference", oldDifferenceTooLarge);
 
@@ -2625,6 +2778,8 @@ Future<Void> updateDatacenterVersionDifference(ClusterControllerData* self) {
 					    .detail("LogServerVersionDifference", self->dcLogServerVersionDifference)
 					    .detail("StorageServerVersionDifference", self->dcStorageServerVersionDifference);
 				}
+			} else {
+				self->clusterHealthWorkerEventProvider->setDatacenterLag({ true, {}, 0 });
 			}
 
 			co_await (delay(SERVER_KNOBS->VERSION_LAG_METRIC_INTERVAL) || onChange);
@@ -2982,6 +3137,7 @@ Future<Void> startRatekeeper(ClusterControllerData* self, double waitTime) {
 				}
 				if (!ratekeeper.present() || ratekeeper.get().id() != interf.get().id()) {
 					self->db.setRatekeeper(interf.get());
+					self->updateClusterHealthMonitorInputs();
 				}
 				checkOutstandingRequests(self);
 				co_return;
@@ -3004,14 +3160,20 @@ Future<Void> monitorRatekeeper(ClusterControllerData* self) {
 
 	while (true) {
 		if (self->db.serverInfo->get().ratekeeper.present() && !self->recruitRatekeeper.get()) {
+			const UID monitoredRatekeeperID = self->db.serverInfo->get().ratekeeper.get().id();
 			auto res = co_await race(waitFailureClient(self->db.serverInfo->get().ratekeeper.get().waitFailure,
 			                                           SERVER_KNOBS->RATEKEEPER_FAILURE_TIME),
-			                         self->recruitRatekeeper.onChange());
+			                         self->recruitRatekeeper.onChange(),
+			                         self->db.serverInfo->onChange());
 			if (res.index() == 0) {
 				const auto& ratekeeper = self->db.serverInfo->get().ratekeeper;
+				if (!ratekeeper.present() || ratekeeper.get().id() != monitoredRatekeeperID) {
+					continue;
+				}
 				TraceEvent("CCRatekeeperDied", self->id).detail("RKID", ratekeeper.get().id());
 				RatekeeperSingleton(ratekeeper).halt(*self, ratekeeper.get().locality.processId());
 				self->db.clearInterf(ProcessClass::RatekeeperClass);
+				self->updateClusterHealthMonitorInputs();
 			}
 		} else {
 			co_await startRatekeeper(self, recruitThrottler.newRecruitment());
@@ -3454,6 +3616,7 @@ Future<Void> clusterControllerCore(ClusterControllerFullInterface interf,
 	self.addActor.send(monitorGlobalConfig(&self.db));
 	// These actors also drain durable CDC state when new stream registration is disabled.
 	self.addActor.send(monitorCDCProxyAssignments(&self));
+	self.addActor.send(rebalanceCDCProxyAssignments(&self));
 	self.addActor.send(monitorAndRecruitCDCProxies(&self));
 	self.addActor.send(updatedChangingDatacenters(&self));
 	self.addActor.send(updatedChangedDatacenters(&self));
@@ -3601,6 +3764,17 @@ Future<Void> clusterController(Reference<IClusterConnectionRecord> connRecord,
 }
 
 namespace {
+
+TEST_CASE("/fdbserver/clustercontroller/globalConfigProtocolChangeUsesCommittedVersion") {
+	constexpr Version committedVersion = 0x0102030405060708;
+	BinaryWriter encodedVersion(Unversioned());
+	encodedVersion << bigEndian64(committedVersion) << uint16_t(7);
+
+	const VersionHistory history = globalConfigHistoryForProtocolChange(encodedVersion.toValue());
+	ASSERT_EQ(history.version, committedVersion);
+	ASSERT_EQ(history.mutations.size(), 0);
+	return Void();
+}
 
 void addProcessesToSameDC(ClusterControllerData& self, const std::vector<NetworkAddress>&& processes) {
 	LocalityData locality;
@@ -3763,6 +3937,340 @@ TEST_CASE("/fdbserver/clustercontroller/unverifiedRegistrationCannotPublishSingl
 	ASSERT(data.id_worker[processId].verified);
 	ASSERT(data.db.serverInfo->get().distributor.present());
 	ASSERT(data.db.serverInfo->get().distributor.get().id() == distributor.id());
+}
+
+WorkerInterface addSingletonTestWorker(ClusterControllerData& data, StringRef processId, StringRef dcId) {
+	LocalityData locality;
+	locality.set(LocalityData::keyProcessId, Standalone<StringRef>(processId));
+	locality.set(LocalityData::keyDcId, Standalone<StringRef>(dcId));
+	WorkerInterface worker(locality);
+	worker.initEndpoints();
+	worker.storage.getEndpoint(TaskPriority::Worker);
+	auto& info = data.id_worker[locality.processId()];
+	info.details =
+	    WorkerDetails(worker, ProcessClass(ProcessClass::UnsetClass, ProcessClass::CommandLineSource), false, true);
+	info.verified = true;
+	return worker;
+}
+
+TEST_CASE("/fdbserver/clustercontroller/replacedRatekeeperSurvivesPreviousFailure") {
+	LocalityData controllerLocality;
+	controllerLocality.set(LocalityData::keyDcId, "primary"_sr);
+	ClusterControllerData data(ClusterControllerFullInterface(),
+	                           controllerLocality,
+	                           ServerCoordinators(Reference<IClusterConnectionRecord>(
+	                               new ClusterConnectionMemoryRecord(ClusterConnectionString()))),
+	                           makeReference<AsyncVar<Optional<UID>>>());
+	WorkerInterface oldWorker = addSingletonTestWorker(data, "old-ratekeeper"_sr, "primary"_sr);
+	WorkerInterface newWorker = addSingletonTestWorker(data, "new-ratekeeper"_sr, "primary"_sr);
+	RatekeeperInterface oldRatekeeper(oldWorker.locality, UID(1, 1));
+	RatekeeperInterface newRatekeeper(newWorker.locality, UID(1, 2));
+	FutureStream<ReplyPromise<Void>> oldFailures = oldRatekeeper.waitFailure.getFuture();
+	FutureStream<ReplyPromise<Void>> newFailures = newRatekeeper.waitFailure.getFuture();
+	FutureStream<HaltRatekeeperRequest> oldHalts = oldRatekeeper.haltRatekeeper.getFuture();
+	FutureStream<HaltRatekeeperRequest> newHalts = newRatekeeper.haltRatekeeper.getFuture();
+
+	auto serverInfo = data.db.serverInfo->get();
+	serverInfo.recoveryState = RecoveryState::ACCEPTING_COMMITS;
+	serverInfo.id = UID(3, 1);
+	data.db.serverInfo->set(serverInfo);
+	data.db.setRatekeeper(oldRatekeeper);
+	Future<Void> monitor = monitorRatekeeper(&data);
+	auto oldWaitOrTimeout = co_await race(oldFailures, delay(2.0));
+	ASSERT_EQ(oldWaitOrTimeout.index(), 0);
+	ReplyPromise<Void> oldFailure = std::get<0>(std::move(oldWaitOrTimeout));
+
+	processRegisteredSingletons(&data, newWorker, {}, newRatekeeper, {});
+	ASSERT(data.db.serverInfo->get().ratekeeper.get().id() == newRatekeeper.id());
+	auto oldHaltOrTimeout = co_await race(oldHalts, delay(2.0));
+	ASSERT_EQ(oldHaltOrTimeout.index(), 0);
+	HaltRatekeeperRequest oldHalt = std::get<0>(std::move(oldHaltOrTimeout));
+	oldHalt.reply.send(Void());
+	oldFailure.sendError(connection_failed());
+
+	auto newWaitOrTimeout = co_await race(newFailures, delay(2.0));
+	ASSERT_EQ(newWaitOrTimeout.index(), 0);
+	ASSERT(data.db.serverInfo->get().ratekeeper.get().id() == newRatekeeper.id());
+	ASSERT(!newHalts.isReady());
+	monitor.cancel();
+}
+
+TEST_CASE("/fdbserver/clustercontroller/ratekeeperReplacementRefreshesMonitors") {
+	LocalityData controllerLocality;
+	controllerLocality.set(LocalityData::keyDcId, "primary"_sr);
+	ClusterControllerData data(ClusterControllerFullInterface(),
+	                           controllerLocality,
+	                           ServerCoordinators(Reference<IClusterConnectionRecord>(
+	                               new ClusterConnectionMemoryRecord(ClusterConnectionString()))),
+	                           makeReference<AsyncVar<Optional<UID>>>());
+	WorkerInterface oldWorker = addSingletonTestWorker(data, "old-ratekeeper"_sr, "primary"_sr);
+	WorkerInterface newWorker = addSingletonTestWorker(data, "new-ratekeeper"_sr, "primary"_sr);
+	RatekeeperInterface oldRatekeeper(oldWorker.locality, UID(1, 1));
+	RatekeeperInterface newRatekeeper(newWorker.locality, UID(1, 2));
+	FutureStream<ReplyPromise<Void>> oldFailures = oldRatekeeper.waitFailure.getFuture();
+	FutureStream<ReplyPromise<Void>> newFailures = newRatekeeper.waitFailure.getFuture();
+	FutureStream<HaltRatekeeperRequest> oldHalts = oldRatekeeper.haltRatekeeper.getFuture();
+	FutureStream<HaltRatekeeperRequest> newHalts = newRatekeeper.haltRatekeeper.getFuture();
+	FutureStream<EventLogRequest> oldEvents = oldWorker.eventLogRequest.getFuture();
+	FutureStream<EventLogRequest> newEvents = newWorker.eventLogRequest.getFuture();
+
+	auto serverInfo = data.db.serverInfo->get();
+	serverInfo.recoveryState = RecoveryState::ACCEPTING_COMMITS;
+	serverInfo.id = UID(3, 1);
+	data.db.serverInfo->set(serverInfo);
+	data.db.setRatekeeper(oldRatekeeper);
+	Future<Void> monitor = monitorRatekeeper(&data);
+	auto oldWaitOrTimeout = co_await race(oldFailures, delay(2.0));
+	ASSERT_EQ(oldWaitOrTimeout.index(), 0);
+	ReplyPromise<Void> oldFailure = std::get<0>(std::move(oldWaitOrTimeout));
+
+	processRegisteredSingletons(&data, newWorker, {}, newRatekeeper, {});
+	ASSERT(data.db.serverInfo->get().ratekeeper.get().id() == newRatekeeper.id());
+	auto oldHaltOrTimeout = co_await race(oldHalts, delay(2.0));
+	ASSERT_EQ(oldHaltOrTimeout.index(), 0);
+	HaltRatekeeperRequest oldHalt = std::get<0>(std::move(oldHaltOrTimeout));
+	auto newWaitOrTimeout = co_await race(newFailures, delay(2.0));
+	ASSERT_EQ(newWaitOrTimeout.index(), 0);
+	ReplyPromise<Void> newFailure = std::get<0>(std::move(newWaitOrTimeout));
+
+	auto latestEvents = data.clusterHealthWorkerEventProvider->getLatestRatekeeperEvents("RkUpdate");
+	auto eventOrTimeout = co_await race(oldEvents, newEvents, delay(2.0));
+	ASSERT_EQ(eventOrTimeout.index(), 1);
+	EventLogRequest request = std::get<1>(std::move(eventOrTimeout));
+	ASSERT(request.eventName == "RkUpdate"_sr);
+	TraceEventFields fields;
+	fields.addField("ReleasedTPS", "100");
+	fields.addField("TPSLimit", "125");
+	request.reply.send(fields);
+	auto events = co_await latestEvents;
+	ASSERT(events.present());
+	ASSERT_EQ(events.get().first.size(), 1);
+	ASSERT(events.get().second.empty());
+	ASSERT_EQ(events.get().first.begin()->second.getDouble("TPSLimit"), 125.0);
+
+	newFailure.sendError(connection_failed());
+	auto newHaltOrTimeout = co_await race(newHalts, delay(2.0));
+	ASSERT_EQ(newHaltOrTimeout.index(), 0);
+	HaltRatekeeperRequest newHalt = std::get<0>(std::move(newHaltOrTimeout));
+	newHalt.reply.send(Void());
+	ASSERT(!data.db.serverInfo->get().ratekeeper.present());
+	auto clearedEvents = co_await data.clusterHealthWorkerEventProvider->getLatestRatekeeperEvents("RkUpdate");
+	ASSERT(!clearedEvents.present());
+	oldHalt.reply.send(Void());
+	oldFailure.sendError(connection_failed());
+	monitor.cancel();
+}
+
+void registerHealthInputTestWorkers(ClusterControllerData& data, std::vector<WorkerInterface>& workers, int count) {
+	for (int i = 0; i < count; ++i) {
+		LocalityData locality;
+		locality.set(LocalityData::keyProcessId, Standalone<StringRef>(format("worker-%d", int(workers.size()))));
+		WorkerInterface worker(locality);
+		worker.initEndpoints();
+		worker.storage.getEndpoint(TaskPriority::Worker);
+		RegisterWorkerRequest request;
+		request.wi = worker;
+		request.initialClass = ProcessClass(ProcessClass::StorageClass, ProcessClass::CommandLineSource);
+		request.processClass = request.initialClass;
+		request.recoveredDiskFiles = true;
+		registerWorker(request, &data);
+		workers.push_back(worker);
+	}
+}
+
+// Checks that a health monitor read sends an event request to every worker.
+Future<Void> checkHealthMonitorReadReachesWorkers(ClusterControllerData* data, std::vector<WorkerInterface> workers) {
+	auto latestEvents = data->clusterHealthWorkerEventProvider->getLatestEvents("TestEvent");
+	for (auto& worker : workers) {
+		auto requestOrTimeout = co_await race(worker.eventLogRequest.getFuture(), delay(2.0));
+		ASSERT_EQ(requestOrTimeout.index(), 0);
+		std::get<0>(std::move(requestOrTimeout)).reply.send(TraceEventFields());
+	}
+	auto events = co_await latestEvents;
+	ASSERT(events.present());
+	ASSERT(events.get().second.empty());
+}
+
+TEST_CASE("/fdbserver/clustercontroller/healthMonitorInputsAfterRegistrationBurst") {
+	ClusterControllerData data(ClusterControllerFullInterface(),
+	                           LocalityData(),
+	                           ServerCoordinators(Reference<IClusterConnectionRecord>(
+	                               new ClusterConnectionMemoryRecord(ClusterConnectionString()))),
+	                           makeReference<AsyncVar<Optional<UID>>>());
+	std::vector<WorkerInterface> workers;
+	registerHealthInputTestWorkers(data, workers, 4);
+	co_await checkHealthMonitorReadReachesWorkers(&data, workers);
+	ASSERT(!data.clusterHealthMonitorInputsStale);
+
+	// Registrations only mark the inputs stale; the next read rebuilds them.
+	registerHealthInputTestWorkers(data, workers, 4);
+	ASSERT(data.clusterHealthMonitorInputsStale);
+	co_await checkHealthMonitorReadReachesWorkers(&data, workers);
+	ASSERT(!data.clusterHealthMonitorInputsStale);
+}
+
+TEST_CASE("/fdbserver/clustercontroller/deferCrossDatacenterSingletonHaltsUntilRecovery") {
+	LocalityData controllerLocality;
+	controllerLocality.set(LocalityData::keyDcId, "new-primary"_sr);
+	ClusterControllerData data(ClusterControllerFullInterface(),
+	                           controllerLocality,
+	                           ServerCoordinators(Reference<IClusterConnectionRecord>(
+	                               new ClusterConnectionMemoryRecord(ClusterConnectionString()))),
+	                           makeReference<AsyncVar<Optional<UID>>>());
+	WorkerInterface remoteWorker = addSingletonTestWorker(data, "remote-singletons"_sr, "old-primary"_sr);
+	LocalityData remoteLocality = remoteWorker.locality;
+	auto& remote = data.id_worker[remoteLocality.processId()];
+	remote.distributorInterf = DataDistributorInterface(remoteLocality, UID(1, 1));
+	remote.ratekeeperInterf = RatekeeperInterface(remoteLocality, UID(1, 2));
+	remote.consistencyScanInterf = ConsistencyScanInterface(remoteLocality, UID(1, 3));
+	FutureStream<HaltDataDistributorRequest> ddHalts = remote.distributorInterf.get().haltDataDistributor.getFuture();
+	FutureStream<HaltRatekeeperRequest> rkHalts = remote.ratekeeperInterf.get().haltRatekeeper.getFuture();
+	FutureStream<HaltConsistencyScanRequest> csHalts =
+	    remote.consistencyScanInterf.get().haltConsistencyScan.getFuture();
+	auto registerSingletons = [&]() {
+		processRegisteredSingletons(
+		    &data, remoteWorker, remote.distributorInterf, remote.ratekeeperInterf, remote.consistencyScanInterf);
+	};
+	auto assertNoHalts = [&]() {
+		ASSERT(!ddHalts.isReady());
+		ASSERT(!rkHalts.isReady());
+		ASSERT(!csHalts.isReady());
+	};
+
+	registerSingletons();
+	assertNoHalts();
+	ASSERT(!data.db.serverInfo->get().distributor.present());
+	ASSERT(!data.db.serverInfo->get().ratekeeper.present());
+	ASSERT(!data.db.serverInfo->get().consistencyScan.present());
+
+	data.recruitingDistributorID = remote.distributorInterf.get().id();
+	registerSingletons();
+	assertNoHalts();
+
+	// A recruitment conflict remains actionable even before placement can be enforced.
+	data.recruitingDistributorID = UID(2, 1);
+	registerSingletons();
+	ASSERT(ddHalts.isReady());
+	HaltDataDistributorRequest conflictingHalt = ddHalts.pop();
+	ASSERT(conflictingHalt.requesterID == data.id);
+	conflictingHalt.reply.send(Void());
+	assertNoHalts();
+	data.recruitingDistributorID = Optional<UID>();
+
+	WorkerInterface master = addSingletonTestWorker(data, "master"_sr, "new-primary"_sr);
+	LocalityData masterLocality = master.locality;
+	data.masterProcessId = masterLocality.processId();
+	auto dbInfo = data.db.serverInfo->get();
+	dbInfo.master.locality = masterLocality;
+	dbInfo.recoveryState = RecoveryState::RECOVERY_TRANSACTION;
+	dbInfo.id = UID(3, 1);
+	data.db.serverInfo->set(dbInfo);
+	registerSingletons();
+	checkBetterSingletons(&data);
+	assertNoHalts();
+
+	dbInfo.recoveryState = RecoveryState::ACCEPTING_COMMITS;
+	dbInfo.id = UID(3, 2);
+	data.db.serverInfo->set(dbInfo);
+	data.masterProcessId = Optional<Standalone<StringRef>>();
+	registerSingletons();
+	checkBetterSingletons(&data);
+	assertNoHalts();
+
+	data.masterProcessId = Standalone<StringRef>("replacement-master"_sr);
+	registerSingletons();
+	checkBetterSingletons(&data);
+	assertNoHalts();
+
+	// Recovery alone must not make an unverified worker's cached registration actionable.
+	data.masterProcessId = masterLocality.processId();
+	remote.verified = false;
+	checkBetterSingletons(&data);
+	assertNoHalts();
+
+	// The existing outstanding-request path must reconsider the cached interfaces without re-registration.
+	remote.verified = true;
+	checkBetterSingletons(&data);
+	ASSERT(ddHalts.isReady());
+	ASSERT(rkHalts.isReady());
+	ASSERT(csHalts.isReady());
+	HaltDataDistributorRequest ddHalt = ddHalts.pop();
+	HaltRatekeeperRequest rkHalt = rkHalts.pop();
+	HaltConsistencyScanRequest csHalt = csHalts.pop();
+	ASSERT(ddHalt.requesterID == data.id);
+	ASSERT(rkHalt.requesterID == data.id);
+	ASSERT(csHalt.requesterID == data.id);
+	ddHalt.reply.send(Void());
+	rkHalt.reply.send(Void());
+	csHalt.reply.send(Void());
+	ASSERT(!data.db.serverInfo->get().distributor.present());
+	ASSERT(!data.db.serverInfo->get().ratekeeper.present());
+	ASSERT(!data.db.serverInfo->get().consistencyScan.present());
+	return Void();
+}
+
+TEST_CASE("/fdbserver/clustercontroller/recheckDeferredSingletonWorkerIdentity") {
+	LocalityData controllerLocality;
+	controllerLocality.set(LocalityData::keyDcId, "primary"_sr);
+	ClusterControllerData data(ClusterControllerFullInterface(),
+	                           controllerLocality,
+	                           ServerCoordinators(Reference<IClusterConnectionRecord>(
+	                               new ClusterConnectionMemoryRecord(ClusterConnectionString()))),
+	                           makeReference<AsyncVar<Optional<UID>>>());
+	WorkerInterface master = addSingletonTestWorker(data, "master"_sr, "primary"_sr);
+	data.masterProcessId = master.locality.processId();
+	auto dbInfo = data.db.serverInfo->get();
+	dbInfo.master.locality = master.locality;
+	dbInfo.recoveryState = RecoveryState::ACCEPTING_COMMITS;
+	dbInfo.id = UID(4, 1);
+	data.db.serverInfo->set(dbInfo);
+
+	WorkerInterface first = addSingletonTestWorker(data, "remote-a"_sr, "remote"_sr);
+	WorkerInterface second = addSingletonTestWorker(data, "remote-b"_sr, "remote"_sr);
+	DataDistributorInterface firstDD(first.locality, UID(5, 1));
+	DataDistributorInterface oldDD(second.locality, UID(5, 2));
+	data.id_worker[first.locality.processId()].distributorInterf = firstDD;
+	data.id_worker[second.locality.processId()].distributorInterf = oldDD;
+	FutureStream<HaltDataDistributorRequest> oldHalts = oldDD.haltDataDistributor.getFuture();
+
+	WorkerInterface replacement(second.locality);
+	replacement.initEndpoints();
+	replacement.storage.getEndpoint(TaskPriority::Worker);
+	ASSERT(replacement.id() != second.id());
+	DataDistributorInterface newDD(replacement.locality, UID(5, 3));
+	FutureStream<HaltDataDistributorRequest> newHalts = newDD.haltDataDistributor.getFuture();
+	auto replaceOnHalt = [](ClusterControllerData* data,
+	                        FutureStream<HaltDataDistributorRequest> halts,
+	                        WorkerInterface replacement,
+	                        DataDistributorInterface replacementDD) -> Future<Void> {
+		HaltDataDistributorRequest halt = co_await halts;
+		ASSERT(halt.requesterID == data->id);
+		auto& entry = data->id_worker.at(replacement.locality.processId());
+		ASSERT(entry.details.interf.id() != replacement.id());
+		entry.details.interf = replacement;
+		entry.distributorInterf = replacementDD;
+		entry.verified = true;
+		halt.reply.send(Void());
+		co_return;
+	};
+	Future<Void> replacementDone = replaceOnHalt(&data, firstDD.haltDataDistributor.getFuture(), replacement, newDD);
+	ASSERT(!replacementDone.isReady());
+
+	// Local halt delivery replaces the second worker during the scan, after its old interface was snapshotted.
+	checkBetterSingletons(&data);
+	ASSERT(replacementDone.isReady());
+	replacementDone.get();
+	ASSERT(!oldHalts.isReady());
+	ASSERT(!newHalts.isReady());
+
+	data.id_worker[first.locality.processId()].distributorInterf = Optional<DataDistributorInterface>();
+	checkBetterSingletons(&data);
+	ASSERT(!oldHalts.isReady());
+	ASSERT(newHalts.isReady());
+	HaltDataDistributorRequest halt = newHalts.pop();
+	ASSERT(halt.requesterID == data.id);
+	halt.reply.send(Void());
+	return Void();
 }
 
 TEST_CASE("/fdbserver/clustercontroller/staleWatcherCannotRemoveReplacement") {
@@ -3937,7 +4445,7 @@ TEST_CASE("/fdbserver/clustercontroller/deferBetterMasterRecoveryUntilInitialSto
 	return Void();
 }
 
-TEST_CASE("/fdbserver/clustercontroller/recoverForExcludedOldTLogLocality") {
+TEST_CASE("/fdbserver/clustercontroller/ignoreExcludedOldTLogLocality") {
 	ClusterControllerData data(ClusterControllerFullInterface(),
 	                           LocalityData(),
 	                           ServerCoordinators(Reference<IClusterConnectionRecord>(
@@ -3969,12 +4477,24 @@ TEST_CASE("/fdbserver/clustercontroller/recoverForExcludedOldTLogLocality") {
 	oldTLogSet.tLogs.push_back(OptionalInterface(oldTLog));
 	OldTLogConf oldTLogConf;
 	oldTLogConf.tLogs.push_back(oldTLogSet);
+	LocalityData currentLocality;
+	currentLocality.set(LocalityData::keyProcessId, Standalone<StringRef>(std::string{ "current-tlog" }));
+	TLogInterface currentTLog(currentLocality);
+	TLogSet currentTLogSet;
+	currentTLogSet.tLogs.push_back(OptionalInterface(currentTLog));
 	ServerDBInfo dbInfo;
 	dbInfo.master.locality = masterLocality;
+	dbInfo.logSystemConfig.tLogs.push_back(currentTLogSet);
 	dbInfo.logSystemConfig.oldTLogs.push_back(oldTLogConf);
 	dbInfo.recoveryState = RecoveryState::FULLY_RECOVERED;
 	data.db.serverInfo->set(dbInfo);
 
+	// An unregistered current log stops unrelated placement comparisons after checking the old roles.
+	ASSERT(!data.betterMasterExists());
+
+	auto& currentWorker = data.id_worker[currentLocality.processId()];
+	currentWorker.details.interf = WorkerInterface(currentLocality);
+	currentWorker.priorityInfo.isExcluded = true;
 	ASSERT(data.betterMasterExists());
 	return Void();
 }
@@ -4352,8 +4872,7 @@ TEST_CASE("/fdbserver/clustercontroller/getDegradationInfo") {
 		data.workerHealth[badPeer4].disconnectedPeers[worker] = { now() - SERVER_KNOBS->CC_MIN_DEGRADATION_INTERVAL - 1,
 			                                                      now() };
 		ASSERT(data.getDegradationInfo().disconnectedServers.size() == 1);
-		ASSERT(data.getDegradationInfo().disconnectedServers.find(worker) !=
-		       data.getDegradationInfo().disconnectedServers.end());
+		ASSERT(data.getDegradationInfo().disconnectedServers.contains(worker));
 		data.workerHealth.clear();
 	}
 
@@ -4479,6 +4998,13 @@ TEST_CASE("/fdbserver/clustercontroller/shouldTriggerRecoveryDueToDegradedServer
 	// Trigger recovery when master is degraded.
 	data.degradationInfo.degradedServers.insert(master);
 	ASSERT(data.shouldTriggerRecoveryDueToDegradedServers());
+	data.degradationInfo.disconnectedServers = { master, tlog };
+	ASSERT_EQ(data.shouldTriggerRecoveryDueToDegradedServers(), SERVER_KNOBS->CC_MAX_EXCLUSION_DUE_TO_HEALTH >= 2);
+	data.degradationInfo.disconnectedServers.insert(resolver);
+	ASSERT_EQ(data.shouldTriggerRecoveryDueToDegradedServers(), SERVER_KNOBS->CC_MAX_EXCLUSION_DUE_TO_HEALTH >= 3);
+	data.degradationInfo.disconnectedServers.erase(master);
+	ASSERT_EQ(data.shouldTriggerRecoveryDueToDegradedServers(), SERVER_KNOBS->CC_MAX_EXCLUSION_DUE_TO_HEALTH >= 3);
+	data.degradationInfo.disconnectedServers.clear();
 	data.degradationInfo.degradedServers.clear();
 	data.degradationInfo.disconnectedServers.insert(master);
 	ASSERT(data.shouldTriggerRecoveryDueToDegradedServers());
@@ -4643,6 +5169,12 @@ TEST_CASE("/fdbserver/clustercontroller/shouldTriggerFailoverDueToDegradedServer
 	data.degradationInfo.degradedServers.insert(tlog);
 	data.degradationInfo.degradedServers.insert(proxy);
 	data.degradationInfo.degradedServers.insert(proxy2);
+	const bool failoverBeforeDuplicateReport = data.shouldTriggerFailoverDueToDegradedServers();
+	data.degradationInfo.disconnectedServers.insert(master);
+	ASSERT_EQ(data.shouldTriggerFailoverDueToDegradedServers(), failoverBeforeDuplicateReport);
+	data.degradationInfo.disconnectedServers = { resolver };
+	ASSERT(data.shouldTriggerFailoverDueToDegradedServers());
+	data.degradationInfo.disconnectedServers.clear();
 	data.degradationInfo.degradedServers.insert(resolver);
 	ASSERT(data.shouldTriggerFailoverDueToDegradedServers());
 	data.degradationInfo.degradedServers.clear();
@@ -4773,6 +5305,337 @@ TEST_CASE("/fdbserver/clustercontroller/invalidateExcludedProcessComplaints") {
 	}
 
 	return Void();
+}
+
+// Adds `count` verified workers of the given process class to `data.id_worker`, each in its
+// own zone within datacenter `dcId`, and returns their interfaces. `classType` is honored so
+// that per-role recruitment fitness differs across the workers.
+static std::vector<WorkerInterface> addRecruitmentTestWorkers(ClusterControllerData& data,
+                                                              Key const& dcId,
+                                                              ProcessClass::ClassType classType,
+                                                              StringRef prefix,
+                                                              int count) {
+	std::vector<WorkerInterface> workers;
+	for (int i = 0; i < count; i++) {
+		std::string pid = prefix.toString() + std::to_string(i);
+		LocalityData locality;
+		locality.set(LocalityData::keyProcessId, Standalone<StringRef>(pid));
+		locality.set(LocalityData::keyZoneId, Standalone<StringRef>(pid + "_zone"));
+		locality.set(LocalityData::keyDcId, dcId);
+		WorkerInterface worker(locality);
+		worker.initEndpoints();
+		auto& info = data.id_worker[locality.processId()];
+		info.verified = true;
+		info.details.interf = worker;
+		info.details.processClass = ProcessClass(classType, ProcessClass::CommandLineSource);
+		info.details.recoveredDiskFiles = true;
+		workers.push_back(worker);
+	}
+	return workers;
+}
+
+static ClusterControllerData makeRecruitmentTestData(Key const& dcId) {
+	LocalityData locality;
+	locality.set(LocalityData::keyDcId, dcId);
+	return ClusterControllerData(
+	    ClusterControllerFullInterface(),
+	    locality,
+	    ServerCoordinators(makeReference<ClusterConnectionMemoryRecord>(ClusterConnectionString())),
+	    makeReference<AsyncVar<Optional<UID>>>());
+}
+
+// Regression test for the original bug: in a small cluster where the desired commit-proxy
+// count equals the number of stateless processes, only one proxy was recruited. The candidate
+// filter compared each candidate's usage against the first-selected worker's usage and so
+// rejected every equally-fit process that already hosted the master or cluster controller.
+// All equally-fit processes must now remain eligible.
+TEST_CASE("/fdbserver/clustercontroller/proxyRecruitmentFillsEqualFitnessProcesses") {
+	const Key dcId = "dc1"_sr;
+	ClusterControllerData data = makeRecruitmentTestData(dcId);
+
+	constexpr int kCount = 3;
+	auto stateless = addRecruitmentTestWorkers(data, dcId, ProcessClass::StatelessClass, "sl"_sr, kCount);
+
+	// Two of the three stateless processes already host the master and cluster controller,
+	// so they start with higher usage than the third.
+	data.masterProcessId = stateless[0].locality.processId();
+	data.clusterControllerProcessId = stateless[1].locality.processId();
+
+	DatabaseConfiguration config;
+	config.initialized = true;
+
+	std::map<Optional<Standalone<StringRef>>, int> id_used;
+	data.updateKnownIds(&id_used);
+
+	auto first =
+	    data.getWorkerForRoleInDatacenter(dcId, recruitment::CommitProxy, recruitment::ExcludeFit, config, id_used);
+	auto proxies =
+	    data.getWorkersForRoleInDatacenter(dcId, recruitment::CommitProxy, kCount, config, id_used, {}, first);
+
+	ASSERT_EQ(proxies.size(), kCount);
+	std::set<Optional<Standalone<StringRef>>> pids;
+	for (const auto& w : proxies) {
+		pids.insert(w.interf.locality.processId());
+	}
+	ASSERT_EQ(pids.size(), kCount); // every proxy on a distinct process
+	return Void();
+}
+
+// Recruitment must still span fitness levels: dedicated commit-proxy processes (BestFit) are
+// preferred, but stateless processes (GoodFit) fill the remainder so the desired count is
+// reached instead of stopping at the best-fit class.
+TEST_CASE("/fdbserver/clustercontroller/proxyRecruitmentSpansFitnessLevels") {
+	const Key dcId = "dc1"_sr;
+	ClusterControllerData data = makeRecruitmentTestData(dcId);
+
+	auto dedicated = addRecruitmentTestWorkers(data, dcId, ProcessClass::CommitProxyClass, "cp"_sr, 2);
+	auto stateless = addRecruitmentTestWorkers(data, dcId, ProcessClass::StatelessClass, "sl"_sr, 3);
+
+	DatabaseConfiguration config;
+	config.initialized = true;
+
+	std::map<Optional<Standalone<StringRef>>, int> id_used;
+	auto first =
+	    data.getWorkerForRoleInDatacenter(dcId, recruitment::CommitProxy, recruitment::ExcludeFit, config, id_used);
+	auto proxies = data.getWorkersForRoleInDatacenter(dcId, recruitment::CommitProxy, 3, config, id_used, {}, first);
+
+	ASSERT_EQ(proxies.size(), 3);
+	std::set<Optional<Standalone<StringRef>>> dedicatedPids, statelessPids;
+	for (const auto& w : dedicated) {
+		dedicatedPids.insert(w.locality.processId());
+	}
+	for (const auto& w : stateless) {
+		statelessPids.insert(w.locality.processId());
+	}
+	int dedicatedCount = 0, statelessCount = 0;
+	std::set<Optional<Standalone<StringRef>>> usedPids;
+	for (const auto& w : proxies) {
+		auto pid = w.interf.locality.processId();
+		usedPids.insert(pid);
+		if (dedicatedPids.count(pid) == 1) {
+			dedicatedCount++;
+		} else if (statelessPids.count(pid) == 1) {
+			statelessCount++;
+		}
+	}
+	ASSERT_EQ(usedPids.size(), 3); // all on distinct processes
+	ASSERT_EQ(dedicatedCount, 2); // both dedicated processes used first
+	ASSERT_EQ(statelessCount, 1); // remainder filled from stateless
+	return Void();
+}
+
+// Regression test for NonDeterministicRecruitment: findWorkersForConfiguration() recruits the
+// configuration twice in simulation and requires both recruitments to produce equal RoleFitness
+// (which includes the worst usage of the recruited workers). The determinism check replays the
+// random sequence of the first pass, so equal fitness here additionally means the candidate
+// filter did not starve the pool: with the master and cluster controller occupying two of the
+// three stateless processes, every proxy must still land on a distinct process, and both passes
+// must agree on the worst usage that results.
+TEST_CASE("/fdbserver/clustercontroller/proxyRecruitmentDeterministicUsage") {
+	const Key dcId = "dc1"_sr;
+	ClusterControllerData data = makeRecruitmentTestData(dcId);
+
+	constexpr int kCount = 3;
+	auto stateless = addRecruitmentTestWorkers(data, dcId, ProcessClass::StatelessClass, "sl"_sr, kCount);
+
+	// Two of the three stateless processes already host the master and cluster controller.
+	data.masterProcessId = stateless[0].locality.processId();
+	data.clusterControllerProcessId = stateless[1].locality.processId();
+
+	DatabaseConfiguration config;
+	config.initialized = true;
+
+	ClusterControllerData::RoleFitness firstFit;
+	ClusterControllerData::RoleFitness secondFit;
+	for (int pass = 0; pass < 2; pass++) {
+		// Each pass re-recruits from scratch with the same initial id_used, mimicking the
+		// two-pass determinism check in findWorkersForConfiguration.
+		std::map<Optional<Standalone<StringRef>>, int> id_used;
+		data.updateKnownIds(&id_used);
+
+		auto first =
+		    data.getWorkerForRoleInDatacenter(dcId, recruitment::GrvProxy, recruitment::ExcludeFit, config, id_used);
+		auto proxies =
+		    data.getWorkersForRoleInDatacenter(dcId, recruitment::GrvProxy, kCount, config, id_used, {}, first);
+
+		// The pool is not artificially cut: every proxy lands on a distinct stateless process.
+		ASSERT_EQ(proxies.size(), kCount);
+		std::set<Optional<Standalone<StringRef>>> pids;
+		for (const auto& w : proxies) {
+			pids.insert(w.interf.locality.processId());
+		}
+		ASSERT_EQ(pids.size(), kCount);
+
+		// Mimic findWorkersForConfiguration's comparison accounting: usage of the recruited
+		// workers is added on top of the initial id_used before computing the fitness.
+		std::map<Optional<Standalone<StringRef>>, int> compareUsed;
+		data.updateKnownIds(&compareUsed);
+		for (const auto& w : proxies) {
+			compareUsed[w.interf.locality.processId()]++;
+		}
+		ClusterControllerData::RoleFitness fit(proxies, recruitment::GrvProxy, compareUsed);
+		if (pass == 0) {
+			firstFit = fit;
+		} else {
+			secondFit = fit;
+		}
+	}
+
+	ASSERT(firstFit == secondFit);
+	return Void();
+}
+
+// Without a minWorker there is no fitness ceiling, so recruitment fills across fitness levels
+// from the best available. This locks in that the fix (which gates on the minWorker's fitness)
+// does not change the no-minWorker path used by log-router recruitment.
+TEST_CASE("/fdbserver/clustercontroller/logRouterRecruitmentWithoutMinWorker") {
+	const Key dcId = "dc1"_sr;
+	ClusterControllerData data = makeRecruitmentTestData(dcId);
+
+	auto stateless = addRecruitmentTestWorkers(data, dcId, ProcessClass::StatelessClass, "sl"_sr, 2);
+	auto transaction = addRecruitmentTestWorkers(data, dcId, ProcessClass::TransactionClass, "tx"_sr, 2);
+
+	DatabaseConfiguration config;
+	config.initialized = true;
+
+	std::map<Optional<Standalone<StringRef>>, int> id_used;
+	auto routers = data.getWorkersForRoleInDatacenter(dcId, recruitment::LogRouter, 4, config, id_used);
+
+	ASSERT_EQ(routers.size(), 4);
+	std::set<Optional<Standalone<StringRef>>> pids;
+	for (const auto& w : routers) {
+		pids.insert(w.interf.locality.processId());
+	}
+	ASSERT_EQ(pids.size(), 4); // all distinct, spanning both fitness levels
+	return Void();
+}
+
+// End-to-end regression test for the original bug through the production recruitment path
+// (findWorkersForConfigurationDispatch). In a small cluster whose desired proxy counts equal
+// the number of stateless processes, every commit proxy, GRV proxy and resolver must be
+// recruited (previously only one commit proxy was), each on a distinct stateless process.
+// Process classes are honored: TLogs land on transaction processes, proxies on stateless ones.
+TEST_CASE("/fdbserver/clustercontroller/proxyColocationOnStateless") {
+	const Key dcId = "dc1"_sr;
+	ClusterControllerData data = makeRecruitmentTestData(dcId);
+	// Make the good-recruitment gate pass so we assert on the recruitment result itself.
+	data.goodRecruitmentTime = Void();
+
+	constexpr int kCount = 3;
+	auto stateless = addRecruitmentTestWorkers(data, dcId, ProcessClass::StatelessClass, "sl"_sr, kCount);
+	auto transaction = addRecruitmentTestWorkers(data, dcId, ProcessClass::TransactionClass, "tx"_sr, kCount);
+	auto storage = addRecruitmentTestWorkers(data, dcId, ProcessClass::StorageClass, "ss"_sr, kCount);
+
+	// Two of the stateless processes already host the master and cluster controller.
+	data.masterProcessId = stateless[0].locality.processId();
+	data.clusterControllerProcessId = stateless[1].locality.processId();
+
+	DatabaseConfiguration config;
+	config.initialized = true;
+	config.usableRegions = 1;
+	RegionInfo region;
+	region.dcId = dcId;
+	config.regions.push_back(region);
+	config.tLogReplicationFactor = kCount;
+	config.desiredTLogCount = kCount;
+	config.commitProxyCount = kCount;
+	config.grvProxyCount = kCount;
+	config.resolverCount = kCount;
+	config.tLogPolicy = makeReference<PolicyOne>();
+	data.db.config = config;
+	data.db.fullyRecoveredConfig = config;
+
+	RecruitFromConfigurationRequest req(config, /*recruitSeedServers=*/false, /*maxOldLogRouters=*/0);
+	auto result = data.findWorkersForConfigurationDispatch(req, /*checkGoodRecruitment=*/true);
+
+	std::set<Optional<Standalone<StringRef>>> statelessPids, transactionPids;
+	for (const auto& w : stateless) {
+		statelessPids.insert(w.locality.processId());
+	}
+	for (const auto& w : transaction) {
+		transactionPids.insert(w.locality.processId());
+	}
+
+	// TLogs are recruited on the transaction processes.
+	ASSERT_EQ(result.tLogs.size(), kCount);
+	for (const auto& interf : result.tLogs) {
+		ASSERT(transactionPids.count(interf.locality.processId()) == 1);
+	}
+
+	// Each proxy/resolver set is fully recruited onto distinct stateless processes.
+	auto assertDistinctStateless = [&statelessPids, kCount](const std::vector<WorkerInterface>& interfaces) {
+		ASSERT_EQ(interfaces.size(), kCount);
+		std::set<Optional<Standalone<StringRef>>> pids;
+		for (const auto& interf : interfaces) {
+			pids.insert(interf.locality.processId());
+			ASSERT(statelessPids.count(interf.locality.processId()) == 1);
+		}
+		ASSERT_EQ(pids.size(), kCount);
+	};
+	assertDistinctStateless(result.commitProxies);
+	assertDistinctStateless(result.grvProxies);
+	assertDistinctStateless(result.resolvers);
+	return Void();
+}
+
+TEST_CASE("/fdbserver/clustercontroller/ClusterHealthMonitor/DatacenterLagSampleLifetime") {
+	using cluster_health::Level;
+	ClusterControllerData data = makeRecruitmentTestData("primary"_sr);
+	data.db.config.usableRegions = 2;
+	TLogInterface primary{ LocalityData() };
+	TLogInterface remote{ LocalityData() };
+	RatekeeperInterface ratekeeper(LocalityData(), UID(1, 1));
+	RatekeeperInterface replacement(LocalityData(), UID(1, 2));
+	auto info = data.db.serverInfo->get();
+	info.id = UID(2, 1);
+	info.recoveryState = RecoveryState::FULLY_RECOVERED;
+	info.ratekeeper = ratekeeper;
+	auto& logs = info.logSystemConfig.tLogs;
+	logs.resize(2);
+	logs[0].tLogs.emplace_back(primary);
+	logs[1].isLocal = false;
+	logs[1].tLogs.emplace_back(remote);
+	data.db.serverInfo->set(info);
+
+	// Keep both logs caught up and hold the last reply so the sample cannot complete yet.
+	auto pendingLagRequest = [&](const RatekeeperInterface& source) {
+		TLogQueuingMetricsReply metrics{};
+		metrics.v = 1;
+		for (const auto* log : { &primary, &remote }) {
+			auto requests = log->getQueuingMetrics.getFuture();
+			ASSERT(requests.isReady());
+			requests.pop().reply.send(metrics);
+		}
+		auto requests = source.getSSVersionLag.getFuture();
+		ASSERT(requests.isReady());
+		return requests.pop();
+	};
+
+	cluster_health::DatacenterLagFactor factor;
+	auto fetchLevel = [&] {
+		return factor.fetchLevel(data.clusterHealthWorkerEventProvider, cluster_health::TrackCodeProbes::False);
+	};
+	Future<Void> sampler = updateDatacenterVersionDifference(&data);
+	const Version limit = SERVER_KNOBS->MAX_VERSION_DIFFERENCE;
+	pendingLagRequest(ratekeeper).reply.send(GetSSVersionLagReply{ limit + 1, 1 });
+	ASSERT_EQ(co_await fetchLevel(), Level::INTERVENTION_REQUIRED);
+
+	data.db.setDistributor(DataDistributorInterface(LocalityData(), UID(3, 1)));
+	auto oldRequest = pendingLagRequest(ratekeeper);
+	ASSERT_EQ(co_await fetchLevel(), Level::INTERVENTION_REQUIRED);
+	ASSERT_EQ(data.clusterHealthWorkerEventProvider->getDatacenterLag().versions.get(), limit);
+
+	data.db.setRatekeeper(replacement);
+	auto newRequest = pendingLagRequest(replacement);
+	ASSERT_EQ(co_await fetchLevel(), Level::METRICS_MISSING);
+
+	// A late reply from the previous ratekeeper cannot supply the replacement's sample.
+	oldRequest.reply.send(GetSSVersionLagReply{ 1, 1 });
+	ASSERT_EQ(co_await fetchLevel(), Level::METRICS_MISSING);
+	newRequest.reply.send(GetSSVersionLagReply{ limit + 2, 1 });
+	ASSERT_EQ(co_await fetchLevel(), Level::INTERVENTION_REQUIRED);
+	ASSERT_EQ(data.clusterHealthWorkerEventProvider->getDatacenterLag().versions.get(), limit + 1);
+	sampler.cancel();
 }
 
 } // namespace

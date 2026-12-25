@@ -32,7 +32,7 @@
 #include "flow/ProcessEvents.h"
 #include "flow/Trace.h"
 #include "fdbclient/DatabaseContext.h"
-#include "fdbclient/NativeAPI.actor.h"
+#include "fdbclient/NativeAPI.h"
 #include "fdbclient/ReadYourWrites.h"
 #include "fdbclient/RunRYWTransaction.h"
 #include "fdbserver/core/Knobs.h"
@@ -782,7 +782,6 @@ struct QuietDatabaseChecker {
 	  : maxDDRunTime(maxDDRunTime), timeoutEvent({ "Timeout"_sr, "TracedTooManyLines"_sr }, timeoutCallback) {}
 
 	void logFailure(StringRef name, StringRef msg, Error const& e) {
-		std::string reasons = fmt::format("{}", fmt::join(lastFailReasons, ", "));
 		TraceEvent(SevError, "QuietDatabaseFailure")
 		    .error(e)
 		    .detail("EventName", name)

@@ -102,25 +102,14 @@ class FDBDatabase extends NativeObjectWrapper implements Database, OptionConsume
 					});
 				}, e);
 		}, e)
-		.thenApply(o -> returnValue.get())
-		.whenComplete((v, t) -> trRef.get().close());
+		.whenComplete((v, t) -> trRef.get().close())
+		.thenApply(o -> returnValue.get());
 	}
 
 	@Override
 	public <T> CompletableFuture<T> readAsync(
 			Function<? super ReadTransaction, ? extends CompletableFuture<T>> retryable, Executor e) {
 		return this.runAsync(retryable, e);
-	}
-
-	@Override
-	protected void finalize() throws Throwable {
-		try {
-			checkUnclosed("Database");
-			close();
-		}
-		finally {
-			super.finalize();
-		}
 	}
 
 	@Override
