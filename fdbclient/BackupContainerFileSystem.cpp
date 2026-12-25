@@ -22,6 +22,7 @@
 #include "fdbclient/BackupFileFormat.h"
 #include "fdbclient/BackupContainer.h"
 #include "flow/BooleanParam.h"
+#include "flow/Platform.h"
 #include "fdbclient/BackupContainerFileSystem.h"
 #include "BackupContainerLocalDirectory.h"
 #include "BackupContainerBlobStore.h"
@@ -168,7 +169,20 @@ public:
 		return path.substr(pos + 1);
 	}
 
+	// Listed paths are used as file names under the container (and fdbdecode --save writes them locally), so skip any
+	// that could escape it.
+	static bool listedPathIsContained(const std::string& path) {
+		if (relativePathIsContained(path)) {
+			return true;
+		}
+		TraceEvent(SevWarnAlways, "BackupContainerInvalidListedPath").suppressFor(60).detail("Path", path);
+		return false;
+	}
+
 	static bool pathToRangeFile(RangeFile& out, const std::string& path, int64_t size) {
+		if (!listedPathIsContained(path))
+			return false;
+
 		std::string name = fileNameOnly(path);
 		RangeFile f;
 		f.fileName = path;
@@ -390,7 +404,7 @@ public:
 		return lastBegin != invalidVersion && lastEnd > end;
 	}
 
-	// Returns the end version such that [begin, end] is continuous.
+	// Returns the end version such that [begin, end] is continuous, or 0 if there is no such end version > begin.
 	// "logs" should be already sorted.
 	static Version getPartitionedLogsContinuousEndVersion(const std::vector<LogFile>& logs, Version begin) {
 		Version end = 0;
@@ -944,8 +958,8 @@ public:
 				// Find the continuousLogEnd after snapshotEndVersion and set it as
 				// maxRestorableVersion.
 				if (desc.mutationLogType == MutationLogType::PARTITIONED_LOG) {
-					// TO DO: Yet to implement similar function findContinuousLogEnd for partitioned logs.
-					desc.maxRestorableVersion = s.endVersion;
+					Version maxContinuousLogEnd = getPartitionedLogsContinuousEndVersion(logs, s.endVersion);
+					desc.maxRestorableVersion = std::max(s.endVersion, maxContinuousLogEnd);
 				} else {
 					Version maxContinuousLogEnd = findContinuousLogEnd(logs, s.endVersion);
 					desc.maxRestorableVersion =
@@ -1175,7 +1189,7 @@ public:
 		// for each range in tags, check all tags from 1 are continouous
 		for (const auto& [beginEnd, count] : tags) {
 			for (int i = 1; i < count; i++) {
-				if (!isContinuous(files, tagIndices[i], beginEnd.first, std::min(beginEnd.second - 1, end), nullptr)) {
+				if (!isContinuous(files, tagIndices[i], beginEnd.first, beginEnd.second, nullptr)) {
 					TraceEvent(SevWarn, "BackupFileNotContinuous")
 					    .detail("Partition", i)
 					    .detail("RangeBegin", beginEnd.first)
@@ -1408,6 +1422,9 @@ public:
 	}
 
 	static bool pathToLogFile(LogFile& out, const std::string& path, int64_t size) {
+		if (!listedPathIsContained(path))
+			return false;
+
 		std::string name = fileNameOnly(path);
 		LogFile f;
 		f.fileName = path;
@@ -1438,6 +1455,9 @@ public:
 	}
 
 	static bool pathToKeyspaceSnapshotFile(KeyspaceSnapshotFile& out, const std::string& path) {
+		if (!listedPathIsContained(path))
+			return false;
+
 		std::string name = fileNameOnly(path);
 		KeyspaceSnapshotFile f;
 		f.fileName = path;
@@ -1500,8 +1520,8 @@ public:
 
 	static constexpr int ENCRYPTION_KEY_MAX_RETRIES = 5;
 
-	static Future<Void> readEncryptionKey(std::string encryptionKeyFileName) {
-		StreamCipherKey const* cipherKey = StreamCipherKey::getGlobalCipherKey();
+	static Future<std::shared_ptr<const StreamCipherKey>> readEncryptionKey(std::string encryptionKeyFileName) {
+		auto cipherKey = std::make_shared<StreamCipherKey>(AES_256_KEY_LENGTH);
 		for (int retries = 0;; ++retries) {
 			const char* errorEvent = "FailedToOpenEncryptionKeyFile";
 			try {
@@ -1510,7 +1530,8 @@ public:
 				    IAsyncFile::OPEN_NO_AIO | IAsyncFile::OPEN_READONLY | IAsyncFile::OPEN_UNCACHED,
 				    0400);
 				errorEvent = "FailedToReadEncryptionKeyFile";
-				int bytesRead = co_await uncancellable(keyFile->read(cipherKey->data(), cipherKey->size(), 0));
+				int bytesRead = co_await uncancellable(
+				    holdWhile(cipherKey, keyFile->read(cipherKey->data(), cipherKey->size(), 0)));
 				if (bytesRead != cipherKey->size()) {
 					TraceEvent(SevError, "InvalidEncryptionKeyFileSize")
 					    .detail("ExpectedSize", cipherKey->size())
@@ -1518,7 +1539,7 @@ public:
 					    .detail("FileName", encryptionKeyFileName);
 					throw invalid_encryption_key_file();
 				}
-				co_return;
+				co_return cipherKey;
 			} catch (Error& e) {
 				if (e.code() == error_code_actor_cancelled) {
 					throw;
@@ -1930,10 +1951,18 @@ std::string BackupContainerFileSystem::encryptionMetadataFileName() {
 }
 
 bool BackupContainerFileSystem::usesEncryption() const {
-	return encryptionSetupFuture.isValid();
+	return encryptionKey.isValid();
 }
 Future<Void> BackupContainerFileSystem::encryptionSetupComplete() const {
-	return encryptionSetupFuture;
+	return usesEncryption() ? success(encryptionKey) : Future<Void>();
+}
+
+Future<Reference<IAsyncFile>> BackupContainerFileSystem::encryptedFile(Future<Reference<IAsyncFile>> file,
+                                                                       AsyncFileEncrypted::Mode mode) const {
+	return map(success(file) && encryptionSetupComplete(),
+	           [file, key = encryptionKey, mode, blockSize = encryptionBlockSize](Void) -> Reference<IAsyncFile> {
+		           return makeReference<AsyncFileEncrypted>(file.get(), mode, blockSize, key.get());
+	           });
 }
 
 Future<Void> BackupContainerFileSystem::writeEntireFileFallback(const std::string& fileName,
@@ -1944,7 +1973,7 @@ Future<Void> BackupContainerFileSystem::writeEntireFileFallback(const std::strin
 
 void BackupContainerFileSystem::setEncryptionKey(Optional<std::string> const& encryptionKeyFileName) {
 	if (encryptionKeyFileName.present()) {
-		encryptionSetupFuture = BackupContainerFileSystemImpl::readEncryptionKey(encryptionKeyFileName.get());
+		encryptionKey = BackupContainerFileSystemImpl::readEncryptionKey(encryptionKeyFileName.get());
 	}
 }
 
@@ -1961,6 +1990,37 @@ int chooseFileSize(std::vector<int>& sizes) {
 		return size;
 	}
 	return deterministicRandom()->randomInt(0, 2e6);
+}
+
+TEST_CASE("/backup/containers/localdir/independentEncryptionKeys") {
+	const std::string base = joinPath(params.getDataDir(), deterministicRandom()->randomUniqueID().toString());
+	auto open = [&](const std::string& name) {
+		return makeReference<BackupContainerLocalDirectory>("file://" + base + name, base + name + ".key", 4096);
+	};
+	co_await BackupContainerFileSystem::createTestEncryptionKeyFile(base + "A.key");
+	co_await BackupContainerFileSystem::createTestEncryptionKeyFile(base + "B.key");
+
+	auto a = open("A");
+	auto fileA = co_await a->writeFile("payload");
+	auto b = open("B");
+	auto fileB = co_await b->writeFile("payload");
+	co_await fileA->append("first", 5);
+	co_await fileB->append("other", 5);
+	co_await fileB->finish();
+	co_await fileA->finish();
+
+	a = open("A");
+	auto readerA = co_await a->readFile("payload");
+	uint8_t bytes[5];
+	ASSERT_EQ(co_await readerA->read(bytes, sizeof(bytes), 0), 5);
+	ASSERT(StringRef(bytes, sizeof(bytes)) == "first"_sr);
+
+	b = open("B");
+	auto readerB = co_await b->readFile("payload");
+	ASSERT_EQ(co_await readerB->read(bytes, sizeof(bytes), 0), 5);
+	ASSERT(StringRef(bytes, sizeof(bytes)) == "other"_sr);
+	ASSERT_EQ(co_await readerA->read(bytes, sizeof(bytes), 0), 5);
+	ASSERT(StringRef(bytes, sizeof(bytes)) == "first"_sr);
 }
 
 Future<Void> writeAndVerifyFile(Reference<IBackupContainer> c, Reference<IBackupFile> f, int size, FlowLock* lock) {
@@ -2262,6 +2322,10 @@ TEST_CASE("/backup/continuous") {
 	ASSERT(!BackupContainerFileSystemImpl::isPartitionedLogsContinuous(files, 0, 99));
 	ASSERT(BackupContainerFileSystemImpl::getPartitionedLogsContinuousEndVersion(files, 0) == 0);
 
+	files.push_back({ 0, 99, 10, "short", 200, 1, 2 });
+	ASSERT(!BackupContainerFileSystemImpl::isPartitionedLogsContinuous(files, 0, 99));
+	files.pop_back();
+
 	files.push_back({ 0, 100, 10, "file2", 200, 1, 2 }); // Tag 1: 0-100
 	std::sort(files.begin(), files.end());
 	ASSERT(BackupContainerFileSystemImpl::isPartitionedLogsContinuous(files, 0, 99));
@@ -2462,6 +2526,105 @@ TEST_CASE("/backup/logs_continuous") {
 	ASSERT(BackupContainerFileSystemImpl::findContinuousLogEnd(files, 400) == invalidVersion);
 	ASSERT(BackupContainerFileSystemImpl::findContinuousLogEnd(files, 401) == invalidVersion);
 	ASSERT(BackupContainerFileSystemImpl::findContinuousLogEnd(files, 450) == invalidVersion);
+
+	return Void();
+}
+
+// writeRangeFile() paths parse; the same name under an escaping path doesn't.
+TEST_CASE("/backup/pathToRangeFile") {
+	const Version fileVersion = 123;
+	const int blockSize = 1048576;
+	const std::string name = format(
+	    "range,%" PRId64 ",%s,%d", fileVersion, deterministicRandom()->randomUniqueID().toString().c_str(), blockSize);
+	const std::string folder = BackupContainerFileSystemImpl::snapshotFolderString(100) + format("/%d/", 0);
+	const std::string oldFolder = BackupContainerFileSystemImpl::old_rangeVersionFolderString(fileVersion);
+
+	for (const std::string& path : { folder + name, oldFolder + name }) {
+		RangeFile rf;
+		ASSERT(BackupContainerFileSystemImpl::pathToRangeFile(rf, path, 4096));
+		ASSERT_EQ(rf.version, fileVersion);
+		ASSERT_EQ(rf.blockSize, blockSize);
+		ASSERT_EQ(rf.fileName, path);
+		ASSERT_EQ(rf.fileSize, 4096);
+	}
+
+	const std::vector<std::string> escaping = {
+		"kvranges/../../x/" + name,
+		folder + "../../../../" + name,
+		oldFolder + "../../../../" + name,
+		"/" + folder + name,
+	};
+	for (const std::string& path : escaping) {
+		RangeFile rf;
+		ASSERT(!BackupContainerFileSystemImpl::pathToRangeFile(rf, path, 4096));
+	}
+
+	return Void();
+}
+
+// writeLogFile() and writeTaggedLogFile() paths parse; the same names under an escaping path don't.
+TEST_CASE("/backup/pathToLogFile") {
+	const Version beginVersion = 100;
+	const Version endVersion = 200;
+	const int blockSize = 1048576;
+	const std::string uid = deterministicRandom()->randomUniqueID().toString();
+	const std::string name = format("log,%lld,%lld,%s,%d", beginVersion, endVersion, uid.c_str(), blockSize);
+	const std::string taggedName =
+	    format("log,%lld,%lld,%s,%d-of-%d,%d", beginVersion, endVersion, uid.c_str(), 1, 3, blockSize);
+	const std::string folder =
+	    BackupContainerFileSystemImpl::logVersionFolderString(beginVersion, MutationLogType::DEFAULT);
+	const std::string taggedFolder =
+	    BackupContainerFileSystemImpl::logVersionFolderString(beginVersion, MutationLogType::PARTITIONED_LOG);
+
+	LogFile lf;
+	ASSERT(BackupContainerFileSystemImpl::pathToLogFile(lf, folder + name, 4096));
+	ASSERT_EQ(lf.beginVersion, beginVersion);
+	ASSERT_EQ(lf.endVersion, endVersion);
+	ASSERT_EQ(lf.blockSize, blockSize);
+	ASSERT_EQ(lf.fileName, folder + name);
+	ASSERT_EQ(lf.fileSize, 4096);
+	ASSERT_EQ(lf.tagId, -1);
+
+	LogFile tagged;
+	ASSERT(BackupContainerFileSystemImpl::pathToLogFile(tagged, taggedFolder + taggedName, 4096));
+	ASSERT_EQ(tagged.beginVersion, beginVersion);
+	ASSERT_EQ(tagged.endVersion, endVersion);
+	ASSERT_EQ(tagged.blockSize, blockSize);
+	ASSERT_EQ(tagged.fileName, taggedFolder + taggedName);
+	ASSERT_EQ(tagged.tagId, 1);
+	ASSERT_EQ(tagged.totalTags, 3);
+
+	const std::vector<std::string> escaping = {
+		"logs/../../x/" + name,
+		folder + "../../../../" + name,
+		"/" + folder + name,
+		taggedFolder + "../../../../" + taggedName,
+		"/" + taggedFolder + taggedName,
+	};
+	for (const std::string& path : escaping) {
+		LogFile f;
+		ASSERT(!BackupContainerFileSystemImpl::pathToLogFile(f, path, 4096));
+	}
+
+	return Void();
+}
+
+// writeKeyspaceSnapshotFile() paths parse; the same name under an escaping path doesn't.
+TEST_CASE("/backup/pathToKeyspaceSnapshotFile") {
+	const std::string name = format("snapshot,%lld,%lld,%lld", 100LL, 200LL, 4096LL);
+	const std::string path = "snapshots/" + name;
+
+	KeyspaceSnapshotFile sf;
+	ASSERT(BackupContainerFileSystemImpl::pathToKeyspaceSnapshotFile(sf, path));
+	ASSERT_EQ(sf.beginVersion, 100);
+	ASSERT_EQ(sf.endVersion, 200);
+	ASSERT_EQ(sf.totalSize, 4096);
+	ASSERT_EQ(sf.fileName, path);
+
+	for (const std::string& escaping : { "snapshots/../../x/" + name, "/" + path }) {
+		KeyspaceSnapshotFile f;
+		ASSERT(!BackupContainerFileSystemImpl::pathToKeyspaceSnapshotFile(f, escaping));
+	}
 
 	return Void();
 }
@@ -2726,6 +2889,204 @@ TEST_CASE("/backup/containers/localdir/continuousLogEndVersion") {
 	    format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int()), Optional<std::string>());
 }
 
+// Writes tagRanges[t] as the [begin, end) partitioned log files of tag t out of tagRanges.size() tags, and one
+// snapshot per entry of snapshotVersions made of range files at those versions. Then checks describeBackup()'s
+// restorable range and getRestoreSet() at min, max, a version in between, max + 1 and extraRestoreChecks.
+// Callers create the Future before co_await-ing it, because gcc 13 hits an internal compiler error on braced-init-list
+// arguments inside a co_await expression.
+Future<Void> testPartitionedLogsRestorability(std::string url,
+                                              std::vector<std::vector<std::pair<Version, Version>>> tagRanges,
+                                              std::vector<std::vector<Version>> snapshotVersions,
+                                              Version expectedMinRestorable,
+                                              Version expectedMaxRestorable,
+                                              std::vector<std::pair<Version, bool>> extraRestoreChecks = {}) {
+	FlowLock lock(100e6);
+	printf("BackupContainerTest URL %s\n", url.c_str());
+	Reference<IBackupContainer> c = IBackupContainer::openContainer(url, {}, {}, 0);
+	try {
+		co_await c->deleteContainer();
+	} catch (Error& e) {
+		if (e.code() != error_code_backup_invalid_url && e.code() != error_code_backup_does_not_exist)
+			throw;
+	}
+	co_await c->create();
+
+	int blockSize = 1024;
+	Key begin = randomKeyBetween(normalKeys);
+	Key end = randomKeyBetween(KeyRangeRef(begin, normalKeys.end));
+	std::vector<Future<Void>> writes;
+	int numLogFiles = 0;
+	for (int tagId = 0; tagId < tagRanges.size(); tagId++) {
+		for (const auto& [logBegin, logEnd] : tagRanges[tagId]) {
+			Reference<IBackupFile> log =
+			    co_await c->writeTaggedLogFile(logBegin, logEnd, blockSize, tagId, tagRanges.size());
+			writes.push_back(writeAndVerifyFile(c, log, 100, &lock));
+			++numLogFiles;
+		}
+	}
+	for (const auto& versions : snapshotVersions) {
+		std::vector<std::string> rangeFileNames;
+		std::vector<std::pair<Key, Key>> snapshotBeginEndKeys;
+		for (int i = 0; i < versions.size(); i++) {
+			Reference<IBackupFile> range = co_await c->writeRangeFile(versions.front(), i, versions[i], blockSize);
+			writes.push_back(writeAndVerifyFile(c, range, 100, &lock));
+			rangeFileNames.push_back(range->getFileName());
+			snapshotBeginEndKeys.emplace_back(begin, end);
+		}
+		writes.push_back(
+		    c->writeKeyspaceSnapshotFile(rangeFileNames, snapshotBeginEndKeys, 100, IncludeKeyRangeMap(buggify())));
+	}
+	co_await waitForAll(writes);
+
+	BackupFileList listing = co_await c->dumpFileList();
+	printFileList(listing);
+	ASSERT_EQ(listing.logs.size(), numLogFiles);
+	ASSERT_EQ(listing.snapshots.size(), snapshotVersions.size());
+
+	BackupDescription desc = co_await c->describeBackup();
+	printf("\n%s\n", desc.toString().c_str());
+	ASSERT(desc.mutationLogType == MutationLogType::PARTITIONED_LOG);
+	ASSERT_EQ(desc.minRestorableVersion, expectedMinRestorable);
+	ASSERT_EQ(desc.maxRestorableVersion, expectedMaxRestorable);
+
+	// This describe starts from the log begin/end metadata saved by the first one.
+	BackupDescription desc2 = co_await c->describeBackup();
+	printf("\n%s\n", desc2.toString().c_str());
+	ASSERT_EQ(desc2.minRestorableVersion, expectedMinRestorable);
+	ASSERT_EQ(desc2.maxRestorableVersion, expectedMaxRestorable);
+
+	std::vector<std::pair<Version, bool>> restoreChecks = {
+		{ expectedMinRestorable, true },
+		{ (expectedMinRestorable + expectedMaxRestorable) / 2, true },
+		{ expectedMaxRestorable, true },
+		{ expectedMaxRestorable + 1, false },
+	};
+	restoreChecks.insert(restoreChecks.end(), extraRestoreChecks.begin(), extraRestoreChecks.end());
+	for (const auto& [version, restorable] : restoreChecks) {
+		Optional<RestorableFileSet> rest = co_await c->getRestoreSet(version);
+		fmt::print("getRestoreSet({}) present={} expected={}\n", version, rest.present(), restorable);
+		ASSERT_EQ(rest.present(), restorable);
+	}
+
+	co_await c->deleteContainer();
+	printf("BackupContainerTest URL=%s PASSED.\n", url.c_str());
+}
+
+// All tags: [0, 100), gap, [200, 400).
+TEST_CASE("/backup/containers/localdir/partitionedLogs/restorableAfterGap") {
+	std::vector<std::pair<Version, Version>> logs = { { 0, 100 }, { 200, 300 }, { 300, 400 } };
+	Future<Void> test =
+	    testPartitionedLogsRestorability(format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int()),
+	                                     { logs, logs },
+	                                     { { 10, 50 }, { 250, 280 } },
+	                                     280,
+	                                     399,
+	                                     { { 50, true }, { 99, true }, { 100, false } });
+	co_await test;
+}
+
+// All tags: [0, 100), gap, [200, 500), except that tag 1 is missing [350, 400).
+TEST_CASE("/backup/containers/localdir/partitionedLogs/restorableAfterGap/singleTagGap") {
+	std::vector<std::pair<Version, Version>> logs = { { 0, 100 }, { 200, 300 }, { 300, 400 }, { 400, 500 } };
+	std::vector<std::pair<Version, Version>> tag1Logs = { { 0, 100 }, { 200, 300 }, { 300, 350 }, { 400, 500 } };
+	Future<Void> test =
+	    testPartitionedLogsRestorability(format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int()),
+	                                     { logs, tag1Logs, logs },
+	                                     { { 10, 50 }, { 250, 280 } },
+	                                     280,
+	                                     349,
+	                                     { { 450, false } });
+	co_await test;
+}
+
+// All tags: [0, 100), gap, [200, 300), ending right after the last snapshot.
+TEST_CASE("/backup/containers/localdir/partitionedLogs/restorableAfterGap/noLogsAfterSnapshot") {
+	std::vector<std::pair<Version, Version>> logs = { { 0, 100 }, { 200, 300 } };
+	Future<Void> test =
+	    testPartitionedLogsRestorability(format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int()),
+	                                     { logs, logs },
+	                                     { { 10, 50 }, { 250, 299 } },
+	                                     299,
+	                                     299);
+	co_await test;
+}
+
+// All tags: [0, 100), gap, [200, 700), except that tag 1 is missing [400, 500).
+TEST_CASE("/backup/containers/localdir/partitionedLogs/restorableAfterGap/multipleSnapshots") {
+	std::vector<std::pair<Version, Version>> logs = { { 0, 100 },   { 200, 300 }, { 300, 400 },
+		                                              { 400, 500 }, { 500, 600 }, { 600, 700 } };
+	std::vector<std::pair<Version, Version>> tag1Logs = {
+		{ 0, 100 }, { 200, 300 }, { 300, 400 }, { 500, 600 }, { 600, 700 }
+	};
+	Future<Void> test = testPartitionedLogsRestorability(
+	    format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int()),
+	    { logs, tag1Logs },
+	    { { 10, 50 }, { 250, 280 }, { 550, 580 } },
+	    580,
+	    699,
+	    { { 50, true }, { 99, true }, { 100, false }, { 280, true }, { 399, true }, { 400, false }, { 450, false } });
+	co_await test;
+}
+
+// All tags: [0, 100), gap, [200, 400), with a single-version snapshot after the gap.
+TEST_CASE("/backup/containers/localdir/partitionedLogs/restorableAfterGap/singleVersionSnapshot") {
+	std::vector<std::pair<Version, Version>> logs = { { 0, 100 }, { 200, 300 }, { 300, 400 } };
+	Future<Void> test =
+	    testPartitionedLogsRestorability(format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int()),
+	                                     { logs, logs },
+	                                     { { 10, 50 }, { 250 } },
+	                                     250,
+	                                     399);
+	co_await test;
+}
+
+// All tags: [0, 100), gap, [200, 400), with every tag 1 file uploaded twice.
+TEST_CASE("/backup/containers/localdir/partitionedLogs/restorableAfterGap/duplicateLogs") {
+	std::vector<std::pair<Version, Version>> logs = { { 0, 100 }, { 200, 300 }, { 300, 400 } };
+	std::vector<std::pair<Version, Version>> tag1Logs = { { 0, 100 },   { 0, 100 },   { 200, 300 },
+		                                                  { 200, 300 }, { 300, 400 }, { 300, 400 } };
+	Future<Void> test =
+	    testPartitionedLogsRestorability(format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int()),
+	                                     { logs, tag1Logs },
+	                                     { { 10, 50 }, { 250, 280 } },
+	                                     280,
+	                                     399,
+	                                     { { 50, true }, { 99, true }, { 100, false } });
+	co_await test;
+}
+
+// All tags: [0, 100), gap, [200, 400). Tag 1 also has [200, 250) and [300, 350), left by uploads that were retried
+// from the same begin version.
+TEST_CASE("/backup/containers/localdir/partitionedLogs/restorableAfterGap/retriedLogs") {
+	std::vector<std::pair<Version, Version>> logs = { { 0, 100 }, { 200, 300 }, { 300, 400 } };
+	std::vector<std::pair<Version, Version>> tag1Logs = {
+		{ 0, 100 }, { 200, 250 }, { 200, 300 }, { 300, 350 }, { 300, 400 }
+	};
+	Future<Void> test =
+	    testPartitionedLogsRestorability(format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int()),
+	                                     { logs, tag1Logs },
+	                                     { { 10, 50 }, { 250, 280 } },
+	                                     280,
+	                                     399);
+	co_await test;
+}
+
+// All tags: [0, 100), gap, [200, 500), except that tag 1 is missing [350, 400). Tag 1's duplicates must not hide
+// that gap.
+TEST_CASE("/backup/containers/localdir/partitionedLogs/restorableAfterGap/duplicateLogsWithSingleTagGap") {
+	std::vector<std::pair<Version, Version>> logs = { { 0, 100 }, { 200, 300 }, { 300, 400 }, { 400, 500 } };
+	std::vector<std::pair<Version, Version>> tag1Logs = { { 0, 100 },   { 200, 300 }, { 200, 300 },
+		                                                  { 300, 350 }, { 300, 350 }, { 400, 500 } };
+	Future<Void> test =
+	    testPartitionedLogsRestorability(format("file://%s/fdb_backups/%llx", params.getDataDir().c_str(), timer_int()),
+	                                     { logs, tag1Logs, logs },
+	                                     { { 10, 50 }, { 250, 280 } },
+	                                     280,
+	                                     349,
+	                                     { { 450, false } });
+	co_await test;
+}
+
 // Verifies that IBackupContainer::ExpireProgress reports both the requested expire version and
 // the version expiration was actually performed to, in the two cases where they can differ:
 //   1. The requested version falls inside a log file, so the actual version is rolled back to
@@ -2969,6 +3330,31 @@ TEST_CASE("/backup/containers/localdir/listKeyspaceSnapshots/versionFilter") {
 	ASSERT_EQ(beyond.size(), 0);
 
 	co_await c->deleteContainer();
+}
+
+// A RangeMapFilters with no prefixes matches nothing, so callers wanting "no filter means everything" must
+// check for an empty prefix list themselves instead of consulting the filter.
+TEST_CASE("/backup/rangeMapFilters/emptyMatchesNothing") {
+	fileBackup::RangeMapFilters empty;
+	ASSERT(!empty.match(KeyRangeRef(""_sr, "\xff"_sr))); // not even the whole keyspace
+	ASSERT(!empty.match(KeyRangeRef("a"_sr, "b"_sr)));
+	ASSERT(!empty.match(KeyValueRef("a"_sr, "v"_sr)));
+
+	std::vector<std::string> prefixes = { "ab" };
+	fileBackup::RangeMapFilters filters;
+	filters.updateFilters(prefixes);
+	ASSERT(filters.match(KeyRangeRef("ab"_sr, "ac"_sr)));
+	ASSERT(filters.match(KeyRangeRef("aa"_sr, "az"_sr)));
+	ASSERT(filters.match(KeyValueRef("abc"_sr, "v"_sr)));
+	ASSERT(!filters.match(KeyRangeRef("b"_sr, "c"_sr)));
+	ASSERT(!filters.match(KeyValueRef("b"_sr, "v"_sr)));
+
+	std::vector<KeyRange> ranges = { KeyRangeRef("m"_sr, "n"_sr) };
+	fileBackup::RangeMapFilters fromRanges(ranges);
+	ASSERT(fromRanges.match(KeyRangeRef("m"_sr, "mz"_sr)));
+	ASSERT(!fromRanges.match(KeyRangeRef("x"_sr, "y"_sr)));
+
+	return Void();
 }
 
 } // namespace backup_test

@@ -21,6 +21,8 @@ package main
 
 import (
 	"context"
+	"os"
+	"path"
 	"strconv"
 	"time"
 
@@ -36,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache/informertest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllertest"
 )
 
@@ -120,6 +123,63 @@ var _ = Describe("Testing FDB Pod client", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(internalCache.InformersByGVK).To(HaveLen(2))
 			})
+		})
+	})
+
+	// The event handler is registered on the typed Pod/Node informers. The metadata must be read from those informers
+	// too, as the informer for metav1.PartialObjectMetadata has its own watch and can be behind the typed informer when
+	// an event is handled. That could lose changes like the IsolateProcessGroupAnnotation.
+	When("reading the pod and node metadata", func() {
+		var metadataClient *kubernetesClient
+		var partialMetadataReads int
+
+		BeforeEach(func() {
+			partialMetadataReads = 0
+			typedClient := fake.NewClientBuilder().
+				WithScheme(fakeClient.Scheme()).
+				WithObjects(
+					&corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+						Name:        podName,
+						Namespace:   namespace,
+						Annotations: map[string]string{api.IsolateProcessGroupAnnotation: "true"},
+					}},
+					&corev1.Node{ObjectMeta: metav1.ObjectMeta{
+						Name:   nodeName,
+						Labels: map[string]string{"foundationdb.org/testing": "awesome"},
+					}},
+				).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*metav1.PartialObjectMetadata); ok {
+							partialMetadataReads++
+						}
+
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}).
+				Build()
+
+			metadataClient = &kubernetesClient{
+				Client:    typedClient,
+				namespace: namespace,
+				podName:   podName,
+				nodeName:  nodeName,
+			}
+		})
+
+		It("should return the metadata without reading from the metadata informer", func() {
+			podMetadata, err := metadataClient.getPodMetadata(context.Background())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(podMetadata.Name).To(Equal(podName))
+			Expect(podMetadata.Namespace).To(Equal(namespace))
+			Expect(podMetadata.Annotations).To(HaveKeyWithValue(api.IsolateProcessGroupAnnotation, "true"))
+
+			nodeMetadata, err := metadataClient.getNodeMetadata(context.Background())
+			Expect(err).NotTo(HaveOccurred())
+			Expect(nodeMetadata.Name).To(Equal(nodeName))
+			Expect(nodeMetadata.Labels).To(HaveKeyWithValue("foundationdb.org/testing", "awesome"))
+
+			Expect(partialMetadataReads).To(BeZero())
 		})
 	})
 
@@ -248,7 +308,32 @@ var _ = Describe("Testing FDB Pod client", func() {
 				Expect(fakeClient.Get(context.Background(), client.ObjectKey{Namespace: namespace, Name: podName}, pod)).NotTo(HaveOccurred())
 
 				Expect(pod.Annotations).To(HaveKeyWithValue(api.CurrentConfigurationAnnotation, ""))
-				Expect(pod.Annotations).To(HaveKeyWithValue(api.EnvironmentAnnotation, "{\"BINARY_DIR\":\"/usr\"}"))
+				Expect(pod.Annotations).To(HaveKeyWithValue(api.EnvironmentAnnotation, "{\"BINARY_DIR\":\"/usr\",\"STAGED_VERSIONS\":\"\"}"))
+			})
+		})
+
+		When("versions are staged in the shared binary directory", func() {
+			BeforeEach(func() {
+				sharedBinaryDir = GinkgoT().TempDir()
+				for _, version := range []string{"7.3.10", "7.1.51"} {
+					Expect(os.MkdirAll(path.Join(sharedBinaryDir, version), 0700)).To(Succeed())
+					Expect(os.WriteFile(path.Join(sharedBinaryDir, version, "fdbserver"), []byte("fdbserver"), 0700)).To(Succeed())
+				}
+				// A directory without a ready binary is not reported.
+				Expect(os.MkdirAll(path.Join(sharedBinaryDir, "7.4.1"), 0700)).To(Succeed())
+
+				mon = &monitor{
+					activeConfiguration: &api.ProcessConfiguration{
+						BinaryPath: "/usr/bin",
+					},
+				}
+			})
+
+			It("should report the sorted staged versions in the environment annotation", func() {
+				pod := &corev1.Pod{}
+				Expect(fakeClient.Get(context.Background(), client.ObjectKey{Namespace: namespace, Name: podName}, pod)).NotTo(HaveOccurred())
+
+				Expect(pod.Annotations).To(HaveKeyWithValue(api.EnvironmentAnnotation, "{\"BINARY_DIR\":\"/usr\",\"STAGED_VERSIONS\":\"7.1.51,7.3.10\"}"))
 			})
 		})
 
@@ -273,7 +358,7 @@ var _ = Describe("Testing FDB Pod client", func() {
 				Expect(fakeClient.Get(context.Background(), client.ObjectKey{Namespace: namespace, Name: podName}, pod)).NotTo(HaveOccurred())
 
 				Expect(pod.Annotations).To(HaveKeyWithValue(api.CurrentConfigurationAnnotation, ""))
-				Expect(pod.Annotations).To(HaveKeyWithValue(api.EnvironmentAnnotation, "{\"BINARY_DIR\":\"/usr\",\"TEST\":\"test-value\"}"))
+				Expect(pod.Annotations).To(HaveKeyWithValue(api.EnvironmentAnnotation, "{\"BINARY_DIR\":\"/usr\",\"STAGED_VERSIONS\":\"\",\"TEST\":\"test-value\"}"))
 			})
 		})
 
@@ -303,7 +388,7 @@ var _ = Describe("Testing FDB Pod client", func() {
 				Expect(fakeClient.Get(context.Background(), client.ObjectKey{Namespace: namespace, Name: podName}, pod)).NotTo(HaveOccurred())
 
 				Expect(pod.Annotations).To(HaveKeyWithValue(api.CurrentConfigurationAnnotation, ""))
-				Expect(pod.Annotations).To(HaveKeyWithValue(api.EnvironmentAnnotation, "{\"BINARY_DIR\":\"/usr\",\"TEST\":\"test-value\"}"))
+				Expect(pod.Annotations).To(HaveKeyWithValue(api.EnvironmentAnnotation, "{\"BINARY_DIR\":\"/usr\",\"STAGED_VERSIONS\":\"\",\"TEST\":\"test-value\"}"))
 			})
 		})
 	})
