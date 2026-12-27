@@ -26,6 +26,7 @@ import (
 	"os"
 	"path"
 	"strconv"
+	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -69,6 +70,10 @@ type kubernetesClient struct {
 	// nodeName defines the node name of the Pod where the fdbkubernetesmonitor instance is running in.
 	// This value is only set if the fdbkubernetesmonitor should watch node events.
 	nodeName string
+
+	// annotationMutex serializes updateAnnotationsOnPod. The update reads the annotations and applies the full set
+	// again, so concurrent updates could otherwise drop the keys of each other.
+	annotationMutex sync.Mutex
 }
 
 func setupCache(namespace string, podName string, nodeName string) (client.WithWatch, cache.Cache, error) {
@@ -179,46 +184,64 @@ func createPodClient(ctx context.Context, logger logr.Logger, enableNodeWatcher 
 }
 
 // getPodMetadata returns a copy of the pod metadata.
+//
+// The Pod is read as a typed corev1.Pod and not as a metav1.PartialObjectMetadata on purpose: the event handler of the
+// kubernetesClient is registered on the typed Pod informer, while the cache serves PartialObjectMetadata reads from a
+// separate metadata informer with its own watch. A client-go informer updates its store before it notifies the event
+// handlers, so reading through the same typed informer guarantees that a reader that was triggered by an event, e.g.
+// a change of the api.IsolateProcessGroupAnnotation, sees at least the state that caused the event. Reading the
+// metadata informer could return an older state and, as no further event is sent, the change would be missed.
 func (podClient *kubernetesClient) getPodMetadata(ctx context.Context) (*metav1.PartialObjectMetadata, error) {
-	metadata := &metav1.PartialObjectMetadata{}
-	metadata.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Pod"))
-	err := podClient.Client.Get(ctx, client.ObjectKey{Namespace: podClient.namespace, Name: podClient.podName}, metadata)
+	pod := &corev1.Pod{}
+	err := podClient.Client.Get(ctx, client.ObjectKey{Namespace: podClient.namespace, Name: podClient.podName}, pod)
 	if err != nil {
 		return nil, err
 	}
 
-	return metadata, nil
+	return &metav1.PartialObjectMetadata{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "Pod",
+			APIVersion: corev1.SchemeGroupVersion.String(),
+		},
+		ObjectMeta: pod.ObjectMeta,
+	}, nil
 }
 
-// getNodeMetadata returns a copy of the node metadata.
+// getNodeMetadata returns a copy of the node metadata. Like getPodMetadata this reads the typed Node, to use the same
+// informer that the event handler is registered on.
 func (podClient *kubernetesClient) getNodeMetadata(ctx context.Context) (*metav1.PartialObjectMetadata, error) {
 	// Only if the fdb-kubernetes-monitor is watching node events we should be returning the node metadata.
 	if podClient.nodeName == "" {
 		return nil, nil
 	}
 
-	metadata := &metav1.PartialObjectMetadata{}
-	metadata.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Node"))
-	err := podClient.Client.Get(ctx, client.ObjectKey{Name: podClient.nodeName}, metadata)
+	node := &corev1.Node{}
+	err := podClient.Client.Get(ctx, client.ObjectKey{Name: podClient.nodeName}, node)
 	if err != nil {
 		return nil, err
 	}
 
-	return metadata, nil
+	return &metav1.PartialObjectMetadata{
+		TypeMeta: metav1.TypeMeta{
+			Kind:       "Node",
+			APIVersion: corev1.SchemeGroupVersion.String(),
+		},
+		ObjectMeta: node.ObjectMeta,
+	}, nil
 }
 
 // retrieveEnvironmentVariables extracts the environment variables we have for
 // an argument into a map.
-func retrieveEnvironmentVariables(monitor *monitor, argument api.Argument, target map[string]string) {
+func retrieveEnvironmentVariables(customEnvironment map[string]string, argument api.Argument, target map[string]string) {
 	if argument.Source != "" {
-		value, err := argument.LookupEnv(monitor.customEnvironment)
+		value, err := argument.LookupEnv(customEnvironment)
 		if err == nil {
 			target[argument.Source] = value
 		}
 	}
 	if argument.Values != nil {
 		for _, childArgument := range argument.Values {
-			retrieveEnvironmentVariables(monitor, childArgument, target)
+			retrieveEnvironmentVariables(customEnvironment, childArgument, target)
 		}
 	}
 }
@@ -226,18 +249,38 @@ func retrieveEnvironmentVariables(monitor *monitor, argument api.Argument, targe
 // updateAnnotations updates annotations on the pod after loading new
 // configuration.
 func (podClient *kubernetesClient) updateAnnotations(ctx context.Context, monitor *monitor) error {
+	// The state is replaced by other goroutines, so work on a snapshot.
+	monitor.mutex.Lock()
+	activeConfiguration := monitor.activeConfiguration
+	activeConfigurationBytes := monitor.activeConfigurationBytes
+	monitor.mutex.Unlock()
+	customEnvironment := monitor.copyCustomEnvironment()
+
 	environment := make(map[string]string)
-	for _, argument := range monitor.activeConfiguration.Arguments {
-		retrieveEnvironmentVariables(monitor, argument, environment)
+	for _, argument := range activeConfiguration.Arguments {
+		retrieveEnvironmentVariables(customEnvironment, argument, environment)
 	}
-	environment["BINARY_DIR"] = path.Dir(monitor.activeConfiguration.BinaryPath)
+	environment["BINARY_DIR"] = path.Dir(activeConfiguration.BinaryPath)
+
+	stagedVersions, err := getStagedVersions()
+	if err != nil {
+		podClient.Logger.Error(err, "Could not list staged versions", "sharedBinaryDir", sharedBinaryDir)
+	} else {
+		monitor.setStagedVersions(formatStagedVersions(stagedVersions))
+	}
+
+	// If the listing failed keep reporting the last known value, omitting the key would look like nothing is staged.
+	if value, known := monitor.getStagedVersions(); known {
+		environment[api.StagedVersionsKey] = value
+	}
+
 	jsonEnvironment, err := json.Marshal(environment)
 	if err != nil {
 		return err
 	}
 
 	return podClient.updateAnnotationsOnPod(ctx, map[string]string{
-		api.CurrentConfigurationAnnotation: string(monitor.activeConfigurationBytes),
+		api.CurrentConfigurationAnnotation: string(activeConfigurationBytes),
 		api.EnvironmentAnnotation:          string(jsonEnvironment),
 	})
 }
@@ -253,6 +296,9 @@ func (podClient *kubernetesClient) updateFdbClusterTimestampAnnotation(ctx conte
 // updateAnnotationsOnPod will update the annotations with the provided annotationChanges. If an annotation exists, it
 // will be updated if the annotation is absent it will be added.
 func (podClient *kubernetesClient) updateAnnotationsOnPod(ctx context.Context, annotationChanges map[string]string) error {
+	podClient.annotationMutex.Lock()
+	defer podClient.annotationMutex.Unlock()
+
 	meta, err := podClient.getPodMetadata(ctx)
 	if err != nil {
 		return err
@@ -325,12 +371,12 @@ func (podClient *kubernetesClient) updateAnnotationsOnPod(ctx context.Context, a
 }
 
 // OnAdd is called when an object is added.
-func (podClient *kubernetesClient) OnAdd(_ interface{}, _ bool) {}
+func (podClient *kubernetesClient) OnAdd(_ any, _ bool) {}
 
 // OnUpdate is also called when a re-list happens, and it will
 // get called even if nothing changed. This is useful for periodically
 // evaluating or syncing something.
-func (podClient *kubernetesClient) OnUpdate(prevObj, newObj interface{}) {
+func (podClient *kubernetesClient) OnUpdate(prevObj, newObj any) {
 	switch castedObj := newObj.(type) {
 	case *corev1.Pod:
 		podClient.Logger.Info("Got event for OnUpdate for Pod resource", "name", castedObj.Name, "namespace", castedObj.Namespace, "generation", castedObj.Generation)
@@ -372,4 +418,4 @@ func (podClient *kubernetesClient) OnUpdate(prevObj, newObj interface{}) {
 // it will get an object of type DeletedFinalStateUnknown. This can
 // happen if the watch is closed and misses the delete event and we don't
 // notice the deletion until the subsequent re-list.
-func (podClient *kubernetesClient) OnDelete(_ interface{}) {}
+func (podClient *kubernetesClient) OnDelete(_ any) {}

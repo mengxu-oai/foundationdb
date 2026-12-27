@@ -1168,7 +1168,7 @@ void DDQueue::launchQueuedWork(std::set<RelocateData, std::greater<RelocateData>
 		RelocateData rd(*it);
 		// A restored move can be held behind the pipeline gate while shard-encoded metadata is disabled.
 		// Restart DD before mutating the queue so the move is cancelled by the rollback path.
-		if (rd.isRestore() && !SERVER_KNOBS->SHARD_ENCODE_LOCATION_METADATA) {
+		if (rd.isRestore() && !ddEnabledState->shardEncodeLocationMetadata()) {
 			throw dd_config_changed();
 		}
 
@@ -2219,6 +2219,8 @@ Future<Void> dataDistributionRelocator(DDQueue* self,
 			TraceEvent ev(relocateShardInterval.severity, "RelocateShardHasDestination", distributorId);
 			RelocateDecision decision{ rd, destIds, extraIds, metrics, parentMetrics };
 			traceRelocateDecision(ev, relocateShardInterval.pairID, decision);
+			// Write the event now, when the destination is chosen, not when this scope ends after the data move.
+			ev.log();
 
 			self->serverCounter.increaseForTeam(rd.src, rd.reason, DDQueue::ServerCounter::LaunchedSource);
 			self->serverCounter.increaseForTeam(destIds, rd.reason, DDQueue::ServerCounter::LaunchedDest);

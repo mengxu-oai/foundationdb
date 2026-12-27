@@ -385,6 +385,12 @@ struct TLogData : NonCopyable {
 
 	Reference<AsyncVar<bool>> degraded;
 	Reference<AsyncVar<bool>> lowDiskTLogExclusion;
+
+	// Last disk-space sample of the low-disk admission check, reused for TLOG_DISK_SPACE_CHECK_INTERVAL.
+	StorageBytes sampledKvStoreBytes;
+	StorageBytes sampledQueueBytes;
+	double diskSpaceSampledAt = -std::numeric_limits<double>::infinity();
+
 	std::vector<TagsAndMessage> tempTagMessages;
 
 	// Distribution of end-to-end server latency of tlog commit requests.
@@ -2809,8 +2815,17 @@ Future<Void> doQueueCommit(TLogData* self,
 		logData->logSystemConsumer->get()->pop(ver, logData->remoteTag, knownCommittedVersion, logData->locality);
 	}
 
+	// Either notification can wake commitQueue and destroy self through an inline disk error.
+	// A stopped log's final version can hand the queue to a replacement with a large batch already buffered.
 	logData->queueCommittedVersion.set(ver);
+	if (logData->terminated.isReady()) {
+		throw actor_cancelled();
+	}
+
 	self->queueCommitEnd.set(commitNumber);
+	if (logData->terminated.isReady()) {
+		throw actor_cancelled();
+	}
 
 	for (auto& it : missingFinalCommit) {
 		TraceEvent("TLogCommitMissingFinalCommit", self->dbgid)
@@ -2855,6 +2870,12 @@ Future<Void> commitQueue(TLogData* self) {
 		}
 
 		while (true) {
+			// A failed commit can destroy self inside sharedActors.send(). Check termination through
+			// logData because the next race reads self->newLogData before co_await observes cancellation.
+			if (logData->terminated.isReady()) {
+				throw actor_cancelled();
+			}
+
 			// Insert enough of a delay to allow this tlog to be stopped and a new one registered
 			// before the commit is issued. These are the conditions which trigger a missingFinalCommit.
 			if (buggify(0.0001) && !g_simulator->speedUpSimulation) {
@@ -3370,16 +3391,24 @@ class ServeTLogInterface {
 		}
 	}
 
-	Future<Void> serveCommits() {
+	// Dispatch can tear down the interface inline. Own the stream so the next await can observe cancellation safely.
+	static Future<Void> serveCommits(TLogData* self,
+	                                 FutureStream<TLogCommitRequest> requests,
+	                                 Reference<LogData> logData,
+	                                 PromiseStream<Void> warningCollectorInput) {
 		while (true) {
-			TLogCommitRequest req = co_await tli.commit.getFuture();
+			TLogCommitRequest req = co_await requests;
 			//TraceEvent("TLogCommitReq", logData->logId).detail("Ver", req.version).detail("PrevVer", req.prevVersion).detail("LogVer", logData->version.get());
 			ASSERT(logData->isPrimary);
 			CODE_PROBE(logData->stopped(), "TLogCommitRequest while stopped");
 			if (logData->stopped()) {
 				req.reply.sendError(tlog_stopped());
 			} else {
-				logData->addActor.send(tLogCommit(self, req, logData, warningCollectorInput));
+				Future<Void> commit = tLogCommit(self, req, logData, warningCollectorInput);
+				if (logData->terminated.isReady()) {
+					throw actor_cancelled();
+				}
+				logData->addActor.send(std::move(commit));
 			}
 		}
 	}
@@ -3453,7 +3482,7 @@ public:
 		              servePeekStreams(),
 		              servePeeks(),
 		              servePops(),
-		              serveCommits(),
+		              serveCommits(self, tli.commit.getFuture(), logData, warningCollectorInput),
 		              serveLocks(),
 		              serveQueuingMetrics(),
 		              serveConfirmRunning(),
@@ -3506,9 +3535,19 @@ double effectiveTLogMinAvailableSpaceRatio() {
 }
 
 static bool canTLogAcceptNewData(TLogData* self, Reference<LogData> logData, Version ver, bool failRecovery) {
-	StorageBytes kvStoreBytes = self->persistentData->getStorageBytes();
-	StorageBytes queueBytes = self->rawPersistentQueue->getStorageBytes();
 	const double minAvailableSpaceRatio = effectiveTLogMinAvailableSpaceRatio();
+	if (minAvailableSpaceRatio <= 0.0) {
+		return true;
+	}
+	// This runs for every version a remote TLog pulls, and each disk-space probe is a realpath() plus a statvfs()
+	// that sums per-CPU counters: probing every time costs a remote TLog about a quarter of its CPU.
+	if (now() - self->diskSpaceSampledAt >= SERVER_KNOBS->TLOG_DISK_SPACE_CHECK_INTERVAL) {
+		self->sampledKvStoreBytes = self->persistentData->getStorageBytes();
+		self->sampledQueueBytes = self->rawPersistentQueue->getStorageBytes();
+		self->diskSpaceSampledAt = now();
+	}
+	const StorageBytes kvStoreBytes = self->sampledKvStoreBytes;
+	const StorageBytes queueBytes = self->sampledQueueBytes;
 	if (self->shouldAcceptNewData(kvStoreBytes, queueBytes, minAvailableSpaceRatio)) {
 		return true;
 	}
