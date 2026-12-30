@@ -20,7 +20,7 @@
 
 #include <boost/lexical_cast.hpp>
 #include "fdbclient/ManagementAPI.h"
-#include "fdbclient/NativeAPI.actor.h"
+#include "fdbclient/NativeAPI.h"
 #include "fdbclient/ReadYourWrites.h"
 #include "fdbclient/SystemData.h"
 #include "fdbclient/SimpleIni.h"
@@ -51,7 +51,6 @@ public: // ctor & dtor
 	explicit SnapTestWorkload(WorkloadContext const& wcx)
 	  : TestWorkload(wcx), numSnaps(0), maxSnapDelay(0.0), testID(0), snapUID() {
 		TraceEvent("SnapTestWorkloadConstructor").log();
-		std::string workloadName = "SnapTest";
 		maxRetryCntToRetrieveMessage = 10;
 
 		numSnaps = getOption(options, "numSnaps"_sr, 0);

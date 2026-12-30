@@ -56,6 +56,7 @@
 #include <map>
 #include <random>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -387,9 +388,12 @@ public:
 		// This exists because writing the queue returns void, not a future
 		Future<Void> writeOperations;
 
-		FlowMutex mutex;
+		// Serializes operations that must wait for IO. It is always taken with takeNoYield(): a yielding take() leaves
+		// the lock held but idle while suspended, so concurrent callers see isBusy() and all take the slow path.
+		// Reference counted so an operation that is still unwinding after the cursor is gone can release safely.
+		Reference<FlowLock> mutex;
 
-		Cursor() : mode(NONE), mutex(true) {}
+		Cursor() : mode(NONE), mutex(makeReference<FlowLock>(1)) {}
 
 		// Initialize a cursor.
 		void init(FIFOQueue* q = nullptr,
@@ -488,14 +492,15 @@ public:
 		}
 
 		// Returns true if the mutex cannot be immediately taken.
-		bool isBusy() const { return !mutex.available(); }
+		bool isBusy() const { return mutex->available() <= 0; }
 
 		// Wait for all operations started before now to be ready, which is done by
 		// obtaining and releasing the mutex.
 		Future<Void> notBusy() {
 			if (isBusy()) {
-				FlowMutex::Lock lock = co_await mutex.take();
-				lock.release();
+				Reference<FlowLock> lock = mutex;
+				co_await lock->takeNoYield();
+				FlowLock::Releaser releaser(*lock);
 			}
 		}
 
@@ -523,7 +528,7 @@ public:
 		}
 
 		Future<Void> loadExtent() {
-			ASSERT(mode == POP | mode == READONLY);
+			ASSERT(mode == POP || mode == READONLY);
 			debug_printf("FIFOQueue::Cursor(%s) loadExtent\n", toString().c_str());
 			page = co_await queue->pager->readExtent(pageID);
 			debug_printf("FIFOQueue::Cursor(%s) loadExtent done. Page: %p\n", toString().c_str(), page->rawData());
@@ -647,43 +652,46 @@ public:
 		}
 
 		// Write item to the next position in the current page or, if it won't fit, add a new page and write it there.
-		static Future<Void> write_impl(Cursor* self, T item) {
-			ASSERT(self->mode == WRITE);
+		Future<Void> write_impl(T item) {
+			ASSERT(this->mode == WRITE);
 
-			FlowMutex::Lock lock;
-			bool mustWait = self->isBusy();
+			Reference<FlowLock> lock;
+			FlowLock::Releaser releaser;
+			bool mustWait = this->isBusy();
 			int bytesNeeded = Codec::bytesNeeded(item);
 			bool needNewPage =
-			    self->pageID == invalidPhysicalPageID || self->offset + bytesNeeded > self->header()->itemSpace;
+			    this->pageID == invalidPhysicalPageID || this->offset + bytesNeeded > this->header()->itemSpace;
 
 			if (g_network->isSimulated()) {
 				// Sometimes (1% probability) decide a new page is needed as long as at least 1 item has been
 				// written (indicated by non-zero offset) to the current page.
-				if ((self->offset > 0) && deterministicRandom()->random01() < 0.01) {
+				if ((this->offset > 0) && deterministicRandom()->random01() < 0.01) {
 					needNewPage = true;
 				}
 			}
 
 			debug_printf("FIFOQueue::Cursor(%s) write(%s) mustWait=%d needNewPage=%d\n",
-			             self->toString().c_str(),
+			             this->toString().c_str(),
 			             ::toString(item).c_str(),
 			             mustWait,
 			             needNewPage);
 
 			// If we have to wait for the mutex because it's busy, or we need a new page, then wait for the mutex.
 			if (mustWait || needNewPage) {
-				lock = co_await self->mutex.take();
+				lock = this->mutex;
+				co_await lock->takeNoYield();
+				releaser = FlowLock::Releaser(*lock);
 
 				// If we had to wait because the mutex was busy, then update needNewPage as another writer
 				// would have changed the cursor state
 				// Otherwise, taking the mutex would be immediate so no other writer could have run
 				if (mustWait) {
 					needNewPage =
-					    self->pageID == invalidPhysicalPageID || self->offset + bytesNeeded > self->header()->itemSpace;
+					    this->pageID == invalidPhysicalPageID || this->offset + bytesNeeded > this->header()->itemSpace;
 					if (g_network->isSimulated()) {
 						// Sometimes (1% probability) decide a new page is needed as long as at least 1 item has been
 						// written (indicated by non-zero offset) to the current page.
-						if ((self->offset > 0) && deterministicRandom()->random01() < 0.01) {
+						if ((this->offset > 0) && deterministicRandom()->random01() < 0.01) {
 							needNewPage = true;
 						}
 					}
@@ -693,14 +701,14 @@ public:
 			// If we need a new page, add one.
 			if (needNewPage) {
 				debug_printf("FIFOQueue::Cursor(%s) write(%s) page is full, adding new page\n",
-				             self->toString().c_str(),
+				             this->toString().c_str(),
 				             ::toString(item).c_str());
 				PhysicalPageID newPageID;
 				// If this is an extent based queue, check if there is an available page in current extent
-				if (self->queue->usesExtents) {
+				if (this->queue->usesExtents) {
 					bool allocateNewExtent = false;
-					if (self->pageID != invalidPhysicalPageID) {
-						auto praw = self->header();
+					if (this->pageID != invalidPhysicalPageID) {
+						auto praw = this->header();
 						if (praw->extentCurPageID < praw->extentEndPageID) {
 							newPageID = praw->extentCurPageID + 1;
 						} else {
@@ -710,25 +718,25 @@ public:
 						allocateNewExtent = true;
 					}
 					if (allocateNewExtent) {
-						PhysicalPageID newPID = co_await self->queue->pager->newExtentPageID(self->queue->queueID);
+						PhysicalPageID newPID = co_await this->queue->pager->newExtentPageID(this->queue->queueID);
 						newPageID = newPID;
 					}
 				} else {
-					PhysicalPageID newPID = co_await self->queue->pager->newPageID();
+					PhysicalPageID newPID = co_await this->queue->pager->newPageID();
 					newPageID = newPID;
 				}
-				self->addNewPage(newPageID, 0, true, true);
+				this->addNewPage(newPageID, 0, true, true);
 
-				++self->queue->numPages;
+				++this->queue->numPages;
 			}
 
 			debug_printf(
-			    "FIFOQueue::Cursor(%s) write(%s) writing\n", self->toString().c_str(), ::toString(item).c_str());
-			auto p = self->header();
-			Codec::writeToBytes(p->begin() + self->offset, item);
-			self->offset += bytesNeeded;
-			p->endOffset = self->offset;
-			++self->queue->numEntries;
+			    "FIFOQueue::Cursor(%s) write(%s) writing\n", this->toString().c_str(), ::toString(item).c_str());
+			auto p = this->header();
+			Codec::writeToBytes(p->begin() + this->offset, item);
+			this->offset += bytesNeeded;
+			p->endOffset = this->offset;
+			++this->queue->numEntries;
 
 			if (mustWait || needNewPage) {
 				// Prevent possible stack overflow if too many waiters which require no IO are queued up
@@ -738,14 +746,12 @@ public:
 					sinceYield = 0;
 					co_await delay(0);
 				}
-
-				lock.release();
 			}
 		}
 
 		void write(const T& item) {
 			// Start the write.  It may complete immediately if no IO was being waited on
-			Future<Void> w = write_impl(this, item);
+			Future<Void> w = write_impl(item);
 			// If it didn't complete immediately, then store the future in operation
 			if (!w.isReady()) {
 				writeOperations = writeOperations && w;
@@ -753,35 +759,33 @@ public:
 		}
 
 		// If readNext() cannot complete immediately because it must wait for IO, it will route to here.
-		// The purpose of this function is to serialize simultaneous readers on self while letting the
+		// The purpose of this function is to serialize simultaneous readers on the cursor while letting the
 		// common case (>99.8% of the time) be handled with low overhead by the non-actor readNext() function.
 		//
-		// The mutex will be taken if locked is false.
+		// The mutex will be taken unless locked is true.
 		// The next page will be waited for if load is true.
 		// Only mutex holders will wait on the page read.
-		static Future<Optional<T>> waitThenReadNext(Cursor* self,
-		                                            Optional<T> inclusiveMaximum,
-		                                            FlowMutex::Lock* lock,
-		                                            bool load) {
-			FlowMutex::Lock localLock;
+		Future<Optional<T>> waitThenReadNext(Optional<T> inclusiveMaximum, bool locked, bool load) {
+			Reference<FlowLock> lock = this->mutex;
+			FlowLock::Releaser releaser;
 
-			// Lock the mutex if it wasn't already locked, so we didn't get a lock pointer
-			if (lock == nullptr) {
-				debug_printf("FIFOQueue::Cursor(%s) waitThenReadNext locking mutex\n", self->toString().c_str());
-				FlowMutex::Lock newLock = co_await self->mutex.take();
-				localLock = newLock;
+			// Lock the mutex unless the caller already owns it
+			if (!locked) {
+				debug_printf("FIFOQueue::Cursor(%s) waitThenReadNext locking mutex\n", this->toString().c_str());
+				co_await lock->takeNoYield();
+				releaser = FlowLock::Releaser(*lock);
 			}
 
 			if (load) {
 				debug_printf("FIFOQueue::Cursor(%s) waitThenReadNext waiting for page load\n",
-				             self->toString().c_str());
-				co_await self->nextPageReader;
+				             this->toString().c_str());
+				co_await this->nextPageReader;
 			}
 
-			Optional<T> result = co_await self->readNext(inclusiveMaximum, &localLock);
+			Optional<T> result = co_await this->readNext(inclusiveMaximum, true);
 
-			// If a lock was not passed in, so this actor locked the mutex above, then unlock it
-			if (lock == nullptr) {
+			// If the caller did not own the lock, this actor took it above and releases it when it returns
+			if (!locked) {
 				// Prevent possible stack overflow if too many waiters which require no IO are queued up
 				// Using static because multiple Cursors can be involved
 				static int sinceYield = 0;
@@ -789,9 +793,6 @@ public:
 					sinceYield = 0;
 					co_await delay(0);
 				}
-
-				debug_printf("FIFOQueue::Cursor(%s) waitThenReadNext unlocking mutex\n", self->toString().c_str());
-				localLock.release();
 			}
 
 			co_return result;
@@ -800,17 +801,16 @@ public:
 		// Read the next item from the cursor, possibly moving to and waiting for a new page if the prior page was
 		// exhausted. If the item is <= inclusiveMaximum, then return it after advancing the cursor to the next item.
 		// Otherwise, return nothing and do not advance the cursor.
-		// If locked is true, this call owns the mutex, which would have been locked by readNext() before a recursive
-		// call. See waitThenReadNext() for more detail.
-		Future<Optional<T>> readNext(const Optional<T>& inclusiveMaximum = {}, FlowMutex::Lock* lock = nullptr) {
+		// If locked is true, the caller owns the mutex. See waitThenReadNext() for more detail.
+		Future<Optional<T>> readNext(const Optional<T>& inclusiveMaximum = {}, bool locked = false) {
 			if ((mode != POP && mode != READONLY) || pageID == invalidPhysicalPageID || pageID == endPageID) {
 				debug_printf("FIFOQueue::Cursor(%s) readNext returning nothing\n", toString().c_str());
 				return Optional<T>();
 			}
 
 			// If we don't have a lock and the mutex isn't available then acquire it
-			if (lock == nullptr && isBusy()) {
-				return waitThenReadNext(this, inclusiveMaximum, lock, false);
+			if (!locked && isBusy()) {
+				return waitThenReadNext(inclusiveMaximum, locked, false);
 			}
 
 			// We now know pageID is valid and should be used, but page might not point to it yet
@@ -826,7 +826,7 @@ public:
 				}
 
 				if (!nextPageReader.isReady()) {
-					return waitThenReadNext(this, inclusiveMaximum, lock, true);
+					return waitThenReadNext(inclusiveMaximum, locked, true);
 				}
 
 				page = nextPageReader.get();
@@ -985,9 +985,9 @@ public:
 	// Fast path extent peekAll (this zooms through the queue reading extents at a time)
 	// Output interface is a promise stream and one vector of results per extent found is sent to the promise stream
 	// Once we are finished reading all the extents of the queue, end_of_stream() is sent to mark completion
-	static Future<Void> peekAll_ext(FIFOQueue* self, PromiseStream<Standalone<VectorRef<T>>> res) {
+	Future<Void> peekAllExt(PromiseStream<Standalone<VectorRef<T>>> res) {
 		Cursor c;
-		c.initReadOnly(self->headReader, true);
+		c.initReadOnly(this->headReader, true);
 
 		debug_printf("FIFOQueue::Cursor(%s) peekAllExt begin\n", c.toString().c_str());
 		if (c.pageID == invalidPhysicalPageID || c.pageID == c.endPageID) {
@@ -1010,18 +1010,18 @@ public:
 
 			Standalone<VectorRef<T>> results;
 			results.reserve(results.arena(),
-			                static_cast<size_t>(self->pagesPerExtent) * self->pager->getPhysicalPageSize() / sizeof(T));
+			                static_cast<size_t>(this->pagesPerExtent) * this->pager->getPhysicalPageSize() / sizeof(T));
 
 			// Loop over all the pages in this extent
 			int pageIdx = 0;
 			while (true) {
 				// Position the page pointer to current page in the extent
-				Reference<ArenaPage> page = c.page->getSubPage(pageIdx++ * self->pager->getPhysicalPageSize(),
-				                                               self->pager->getLogicalPageSize());
+				Reference<ArenaPage> page = c.page->getSubPage(pageIdx++ * this->pager->getPhysicalPageSize(),
+				                                               this->pager->getLogicalPageSize());
 				debug_printf("FIFOQueue::Cursor(%s) peekALLExt %s. Offset %d\n",
 				             c.toString().c_str(),
 				             toString(c.pageID).c_str(),
-				             c.pageID * self->pager->getPhysicalPageSize());
+				             c.pageID * this->pager->getPhysicalPageSize());
 
 				try {
 					page->postReadHeader(c.pageID);
@@ -1029,26 +1029,26 @@ public:
 				} catch (Error& e) {
 					bool isInjected = false;
 					if (g_network->isSimulated()) {
-						auto num4kBlocks = std::max(self->pager->getPhysicalPageSize() / 4096, 1);
-						auto startBlock = (c.pageID * self->pager->getPhysicalPageSize()) / 4096;
+						auto num4kBlocks = std::max(this->pager->getPhysicalPageSize() / 4096, 1);
+						auto startBlock = (c.pageID * this->pager->getPhysicalPageSize()) / 4096;
 						auto iter = g_simulator->corruptedBlocks.lower_bound(
-						    std::make_pair(self->pager->getName(), startBlock));
-						if (iter->first == self->pager->getName() && iter->second < startBlock + num4kBlocks) {
+						    std::make_pair(this->pager->getName(), startBlock));
+						if (iter->first == this->pager->getName() && iter->second < startBlock + num4kBlocks) {
 							isInjected = true;
 						}
 					}
 					TraceEvent(isInjected ? SevWarnAlways : SevError, "RedwoodChecksumFailed")
 					    .error(e)
 					    .detail("PageID", c.pageID)
-					    .detail("PageSize", self->pager->getPhysicalPageSize())
-					    .detail("Offset", c.pageID * self->pager->getPhysicalPageSize())
-					    .detail("Filename", self->pager->getName());
+					    .detail("PageSize", this->pager->getPhysicalPageSize())
+					    .detail("Offset", c.pageID * this->pager->getPhysicalPageSize())
+					    .detail("Filename", this->pager->getName());
 
 					debug_printf("FIFOQueue::Cursor(%s) peekALLExt getSubPage error=%s for %s. Offset %d ",
 					             c.toString().c_str(),
 					             e.what(),
 					             toString(c.pageID).c_str(),
-					             c.pageID * self->pager->getPhysicalPageSize());
+					             c.pageID * this->pager->getPhysicalPageSize());
 					if (isInjected) {
 						throw e.asInjectedFault();
 					}
@@ -1090,12 +1090,12 @@ public:
 
 					// Since we have reached the end of the queue, verify that the number of entries read matches
 					// the queue metadata. If it does, send end_of_stream() to mark completion, else throw an error
-					if (entriesRead != self->numEntries) {
+					if (entriesRead != this->numEntries) {
 						Error e = internal_error(); // TODO:  Something better?
 						TraceEvent(SevError, "RedwoodQueueNumEntriesMisMatch")
 						    .error(e)
 						    .detail("EntriesRead", entriesRead)
-						    .detail("ExpectedEntries", self->numEntries);
+						    .detail("ExpectedEntries", this->numEntries);
 						throw e;
 					}
 					res.sendError(end_of_stream());
@@ -1110,20 +1110,18 @@ public:
 
 					// send an extent worth of entries to the promise stream
 					res.send(results);
-					self->pager->releaseExtentReadLock();
+					this->pager->releaseExtentReadLock();
 					break;
 				}
 			} // End of Extent
 		} // End of Queue
 	}
 
-	Future<Void> peekAllExt(PromiseStream<Standalone<VectorRef<T>>> resStream) { return peekAll_ext(this, resStream); }
-
-	static Future<Standalone<VectorRef<T>>> peekAll_impl(FIFOQueue* self) {
+	Future<Standalone<VectorRef<T>>> peekAll() {
 		Standalone<VectorRef<T>> results;
 		Cursor c;
-		c.initReadOnly(self->headReader);
-		results.reserve(results.arena(), self->numEntries);
+		c.initReadOnly(this->headReader);
+		results.reserve(results.arena(), this->numEntries);
 
 		int sinceYield = 0;
 		while (true) {
@@ -1143,16 +1141,12 @@ public:
 		co_return results;
 	}
 
-	Future<Standalone<VectorRef<T>>> peekAll() { return peekAll_impl(this); }
-
-	static Future<Optional<T>> peek_impl(FIFOQueue* self) {
+	Future<Optional<T>> peek() {
 		Cursor c;
-		c.initReadOnly(self->headReader);
+		c.initReadOnly(this->headReader);
 		Optional<T> x = co_await c.readNext();
 		co_return x;
 	}
-
-	Future<Optional<T>> peek() { return peek_impl(this); }
 
 	// Pop the next item on front of queue if it is <= inclusiveMaximum or if inclusiveMaximum is not present
 	Future<Optional<T>> pop(Optional<T> inclusiveMaximum = {}) { return headReader.readNext(inclusiveMaximum); }
@@ -1207,13 +1201,13 @@ public:
 	//   - queue push() can call pager->newPageID() which can call pop() on the same or another queue
 	// This creates a circular dependency with 1 or more queues when those queues are used by the pager
 	// to manage free page IDs.
-	static Future<bool> preFlush_impl(FIFOQueue* self) {
-		debug_printf("FIFOQueue(%s) preFlush begin\n", self->name.c_str());
-		co_await self->notBusy();
+	Future<bool> preFlush() {
+		debug_printf("FIFOQueue(%s) preFlush begin\n", this->name.c_str());
+		co_await this->notBusy();
 
 		// Completion of the pending operations as of the start of notBusy() could have began new operations,
 		// so see if any work is pending now.
-		bool workPending = self->isBusy();
+		bool workPending = this->isBusy();
 
 		if (!workPending) {
 			// A newly created or flushed queue starts out in a state where its tail page to be written to is empty.
@@ -1225,63 +1219,61 @@ public:
 			//
 			// If the newTailPage future is ready but it's an invalid page and the tail page we are currently pointed to
 			// has had items added to it, then get a new tail page ID.
-			if (self->newTailPage.isReady() && self->newTailPage.get() == invalidPhysicalPageID) {
-				if (self->tailWriter.pendingTailWrites()) {
-					debug_printf("FIFOQueue(%s) preFlush starting to get new page ID\n", self->name.c_str());
-					if (self->usesExtents) {
-						if (self->tailWriter.pageID == invalidPhysicalPageID) {
-							self->newTailPage = self->pager->newExtentPageID(self->queueID);
-							self->tailPageNewExtent = true;
-							self->prevExtentEndPageID = invalidPhysicalPageID;
+			if (this->newTailPage.isReady() && this->newTailPage.get() == invalidPhysicalPageID) {
+				if (this->tailWriter.pendingTailWrites()) {
+					debug_printf("FIFOQueue(%s) preFlush starting to get new page ID\n", this->name.c_str());
+					if (this->usesExtents) {
+						if (this->tailWriter.pageID == invalidPhysicalPageID) {
+							this->newTailPage = this->pager->newExtentPageID(this->queueID);
+							this->tailPageNewExtent = true;
+							this->prevExtentEndPageID = invalidPhysicalPageID;
 						} else {
-							auto p = self->tailWriter.header();
+							auto p = this->tailWriter.header();
 							debug_printf(
 							    "FIFOQueue(%s) newTailPage tailWriterPage %u extentCurPageID %u, extentEndPageID %u\n",
-							    self->name.c_str(),
-							    self->tailWriter.pageID,
+							    this->name.c_str(),
+							    this->tailWriter.pageID,
 							    p->extentCurPageID,
 							    p->extentEndPageID);
 							if (p->extentCurPageID < p->extentEndPageID) {
-								self->newTailPage = p->extentCurPageID + 1;
-								self->tailPageNewExtent = false;
-								self->prevExtentEndPageID = p->extentEndPageID;
+								this->newTailPage = p->extentCurPageID + 1;
+								this->tailPageNewExtent = false;
+								this->prevExtentEndPageID = p->extentEndPageID;
 							} else {
-								self->newTailPage = self->pager->newExtentPageID(self->queueID);
-								self->tailPageNewExtent = true;
-								self->prevExtentEndPageID = invalidPhysicalPageID;
+								this->newTailPage = this->pager->newExtentPageID(this->queueID);
+								this->tailPageNewExtent = true;
+								this->prevExtentEndPageID = invalidPhysicalPageID;
 							}
 						}
 						debug_printf("FIFOQueue(%s) newTailPage tailPageNewExtent:%d prevExtentEndPageID: %u "
 						             "tailWriterPage %u\n",
-						             self->name.c_str(),
-						             self->tailPageNewExtent,
-						             self->prevExtentEndPageID,
-						             self->tailWriter.pageID);
+						             this->name.c_str(),
+						             this->tailPageNewExtent,
+						             this->prevExtentEndPageID,
+						             this->tailWriter.pageID);
 					} else {
-						self->newTailPage = self->pager->newPageID();
+						this->newTailPage = this->pager->newPageID();
 					}
 					workPending = true;
 				} else {
-					if (self->usesExtents) {
-						auto p = self->tailWriter.header();
-						self->prevExtentEndPageID = p->extentEndPageID;
-						self->tailPageNewExtent = false;
+					if (this->usesExtents) {
+						auto p = this->tailWriter.header();
+						this->prevExtentEndPageID = p->extentEndPageID;
+						this->tailPageNewExtent = false;
 						debug_printf("FIFOQueue(%s) newTailPage tailPageNewExtent: %d prevExtentEndPageID: %u "
 						             "tailWriterPage %u\n",
-						             self->name.c_str(),
-						             self->tailPageNewExtent,
-						             self->prevExtentEndPageID,
-						             self->tailWriter.pageID);
+						             this->name.c_str(),
+						             this->tailPageNewExtent,
+						             this->prevExtentEndPageID,
+						             this->tailWriter.pageID);
 					}
 				}
 			}
 		}
 
-		debug_printf("FIFOQueue(%s) preFlush returning %d\n", self->name.c_str(), workPending);
+		debug_printf("FIFOQueue(%s) preFlush returning %d\n", this->name.c_str(), workPending);
 		co_return workPending;
 	}
-
-	Future<bool> preFlush() { return preFlush_impl(this); }
 
 	void finishFlush() {
 		debug_printf("FIFOQueue(%s) finishFlush start\n", name.c_str());
@@ -1328,17 +1320,15 @@ public:
 		debug_printf("FIFOQueue(%s) finishFlush end\n", name.c_str());
 	}
 
-	static Future<Void> flush_impl(FIFOQueue* self) {
+	Future<Void> flush() {
 		while (true) {
-			bool notDone = co_await self->preFlush();
+			bool notDone = co_await this->preFlush();
 			if (!notDone) {
 				break;
 			}
 		}
-		self->finishFlush();
+		this->finishFlush();
 	}
-
-	Future<Void> flush() { return flush_impl(this); }
 
 	IPager2* pager;
 	QueueID queueID;
@@ -1652,12 +1642,14 @@ class ObjectCache : NonCopyable {
 	using CacheT = std::unordered_map<IndexType, Entry>;
 
 	struct Entry : public boost::intrusive::list_base_hook<> {
-		Entry() : hits(0), size(0) {}
+		Entry() : hits(0), size(0), freq(0) {}
 		IndexType index;
 		ObjectType item;
 		int hits;
 		int size;
 		bool ownedByEvictor;
+		// Clock only: hits since the front of the eviction order last passed this entry, capped at maxFreq.
+		uint8_t freq;
 		CacheT* pCache;
 	};
 
@@ -1668,9 +1660,38 @@ public:
 	// Not all objects tracked by the Evictor are in its evictionOrder, as ObjectCaches
 	// using this Evictor can temporarily remove entries to an external order but they
 	// must eventually give them back with moveIn() or remove them with reclaim().
+	// The eviction order has the next eviction candidate at the front, and the policy decides what a hit does to it.
 	class Evictor : NonCopyable {
 	public:
-		explicit(false) Evictor(int64_t sizeLimit = 0) : sizeLimit(sizeLimit) {}
+		enum class Policy : uint8_t {
+			// Perfect LRU: a hit moves the entry to the back of the eviction order.
+			Lru,
+			// CLOCK, or second chance: a hit bumps a small counter in place and the entry keeps its position, which
+			// is much cheaper than relinking a list node on the hit path. When the front of the eviction order has a
+			// nonzero counter, trim() decrements it and moves the entry to the back instead of evicting it.
+			Clock,
+		};
+
+		// Capped at 3, the most a 2 bit counter can hold, which also matches the S3-FIFO paper's cap.
+		static constexpr uint8_t maxFreq = 3;
+
+		explicit Evictor(int64_t sizeLimit = 0) : sizeLimit(sizeLimit) {}
+
+		// Selects the eviction policy. Both policies share one eviction order, so this is safe with pages already
+		// cached and takes effect for later hits and evictions.
+		//
+		// maxSecondChances bounds the second chances one trim() call grants before it evicts the front of the
+		// eviction order whatever its counter says. Without it, trimming after every page was hit walks the whole
+		// order up to maxFreq times before anything can go, and each step is a pointer chase to a different page. It
+		// is a limit on the call rather than on each eviction, so a call that must evict many pages may force some
+		// earlier than Clock strictly would. Ignored under Lru.
+		void setPolicy(Policy newPolicy, uint32_t maxSecondChances) {
+			CODE_PROBE(newPolicy != policy && !evictionOrder.empty(),
+			           "Redwood page cache eviction policy changed with pages cached");
+			policy = newPolicy;
+			this->maxSecondChances = maxSecondChances;
+		}
+		Policy getPolicy() const { return policy; }
 
 		// Evictors are normally singletons, either one per real process or one per virtual process in simulation
 		static Evictor* getEvictor() {
@@ -1690,12 +1711,21 @@ public:
 			ASSERT(e.ownedByEvictor);
 			dest.splice(dest.end(), evictionOrder, EvictionOrderT::s_iterator_to(e));
 			e.ownedByEvictor = false;
+			// Only moved out to be evicted next, so it must not get a second chance when it comes back.
+			e.freq = 0;
 			++movedOutCount;
 		}
 
-		// Move an entry to the back of the eviction order if it is in the eviction order
-		void moveToBack(Entry& e) {
+		// Record a cache hit on an entry that is in the eviction order. Under Lru that moves it to the back, under
+		// Clock it bumps the entry's counter.
+		void recordHit(Entry& e) {
 			ASSERT(e.ownedByEvictor);
+			if (policy == Policy::Clock) {
+				if (e.freq < maxFreq) {
+					++e.freq;
+				}
+				return;
+			}
 			evictionOrder.splice(evictionOrder.end(), evictionOrder, EvictionOrderT::s_iterator_to(e));
 		}
 
@@ -1717,6 +1747,11 @@ public:
 			e.ownedByEvictor = true;
 		}
 
+		void resize(Entry& e, int size) {
+			sizeUsed += int64_t(size) - e.size;
+			e.size = size;
+		}
+
 		// Claim ownership of an entry, removing its size from the current size and removing it
 		// from the eviction order if it exists there
 		void reclaim(Entry& e) {
@@ -1731,11 +1766,29 @@ public:
 			}
 		}
 
-		void trim(int additionalSpaceNeeded = 0) {
-			int attemptsLeft = FLOW_KNOBS->MAX_EVICT_ATTEMPTS;
+		// Returns the number of entries evicted
+		int trim(int additionalSpaceNeeded = 0, int attemptsLeft = FLOW_KNOBS->MAX_EVICT_ATTEMPTS) {
 			// While the cache is too big, evict the oldest entry until the oldest entry can't be evicted.
-			while (attemptsLeft-- > 0 && sizeUsed > (sizeLimit - reservedSize - additionalSpaceNeeded) &&
+			int evictedCount = 0;
+			uint32_t secondChances = 0;
+			while (attemptsLeft > 0 && sizeUsed > (sizeLimit - reservedSize - additionalSpaceNeeded) &&
 			       !evictionOrder.empty()) {
+				if (policy == Policy::Clock && evictionOrder.front().freq > 0) {
+					// Passing an entry is not an attempt to evict it, so second chances are bounded by
+					// maxSecondChances instead of using up attempts. Otherwise a run of hit pages at the front as long
+					// as the attempts could spend all of them and free nothing, leaving the cache over its limit.
+					if (secondChances < maxSecondChances) {
+						CODE_PROBE(true, "Redwood page cache clock gave a second chance");
+						--evictionOrder.front().freq;
+						evictionOrder.shift_forward(1);
+						++secondChances;
+						continue;
+					}
+					CODE_PROBE(true,
+					           "Redwood page cache clock evicted a hit page because its second chance budget ran out");
+				}
+				--attemptsLeft;
+
 				Entry& toEvict = evictionOrder.front();
 
 				debug_printf("Evictor count=%d sizeUsed=%" PRId64 " sizeLimit=%" PRId64 " sizePenalty=%" PRId64
@@ -1761,8 +1814,10 @@ public:
 					debug_printf("Evicting %s\n", ::toString(toEvict.index).c_str());
 					evictionOrder.pop_front();
 					toEvict.pCache->erase(toEvict.index);
+					++evictedCount;
 				}
 			}
+			return evictedCount;
 		}
 
 		int64_t getCountUsed() const { return evictionOrder.size() + movedOutCount; }
@@ -1796,6 +1851,8 @@ public:
 		int64_t sizeLimit;
 
 	private:
+		Policy policy = Policy::Lru;
+		uint32_t maxSecondChances = 0;
 		EvictionOrderT evictionOrder;
 		// Size of all entries in the eviction order or held in external eviction orders
 		int64_t sizeUsed = 0;
@@ -1803,7 +1860,7 @@ public:
 		int64_t movedOutCount = 0;
 	};
 
-	explicit(false) ObjectCache(Evictor* evictor = nullptr) : pEvictor(evictor) {
+	explicit ObjectCache(Evictor* evictor = nullptr) : pEvictor(evictor) {
 		if (pEvictor == nullptr) {
 			pEvictor = Evictor::getEvictor();
 		}
@@ -1835,7 +1892,8 @@ public:
 	}
 
 	// Get the object for i or create a new one.
-	// After a get(), the object for i is the last in evictionOrder.
+	// After a get(), a new object for i is the last in evictionOrder. A hit moves it last under Lru and leaves it in
+	// place under Clock.
 	// If noHit is set, do not consider this access to be cache hit if the object is present
 	// If noMiss is set, do not consider this access to be a cache miss if the object is not present
 	ObjectType& get(const IndexType& index, int size, bool noHit = false) {
@@ -1843,12 +1901,16 @@ public:
 
 		// If entry is linked into an evictionOrder
 		if (entry.is_linked()) {
+			if (entry.size != size) {
+				// Reused indices can have a different size. Trimming here could evict the entry being returned.
+				pEvictor->resize(entry, size);
+			}
 			// If this access is meant to be a hit
 			if (!noHit) {
 				++entry.hits;
-				// If item eviction is not prioritized, move to end of eviction order
+				// If item eviction is not prioritized, record the hit in the eviction order
 				if (entry.ownedByEvictor) {
-					pEvictor->moveToBack(entry);
+					pEvictor->recordHit(entry);
 				}
 			}
 		} else {
@@ -1859,6 +1921,7 @@ public:
 			entry.pCache = &cache;
 			entry.hits = 0;
 			entry.size = size;
+			entry.freq = 0;
 
 			pEvictor->trim(entry.size);
 			pEvictor->addNew(entry);
@@ -1868,25 +1931,23 @@ public:
 	}
 
 	// Clears the cache, saving the entries to second cache, then waits for each item to be evictable and evicts it.
-	static Future<Void> clear_impl(ObjectCache* self, bool waitForSafeEviction) {
+	Future<Void> clear(bool waitForSafeEviction = false) {
 		// Claim ownership of all of our cached items, removing them from the evictor's control and quota.
-		for (auto& ie : self->cache) {
-			self->pEvictor->reclaim(ie.second);
+		for (auto& ie : this->cache) {
+			this->pEvictor->reclaim(ie.second);
 		}
 
 		// All items are in the cache so we don't need the prioritized eviction order anymore, and the cache is about
 		// to be destroyed so the prioritizedEvictions head/tail will become invalid.
-		self->prioritizedEvictions.clear();
+		this->prioritizedEvictions.clear();
 
-		auto i = self->cache.begin();
-		while (i != self->cache.end()) {
+		auto i = this->cache.begin();
+		while (i != this->cache.end()) {
 			co_await (waitForSafeEviction ? i->second.item.onEvictable() : i->second.item.cancel());
 			++i;
 		}
-		self->cache.clear();
+		this->cache.clear();
 	}
-
-	Future<Void> clear(bool waitForSafeEviction = false) { return clear_impl(this, waitForSafeEviction); }
 
 	// Move the prioritized evictions queued to the front of the eviction order
 	void flushPrioritizedEvictions() { pEvictor->moveIn(prioritizedEvictions); }
@@ -1898,7 +1959,7 @@ private:
 };
 
 template <class T>
-Future<T> forwardError(Future<T> f, Promise<Void> target, ExplicitVoid = {}) {
+Future<T> forwardErrorSlow(Future<T> f, Promise<Void> target, ExplicitVoid = {}) {
 	try {
 		T x = co_await f;
 		co_return x;
@@ -1911,6 +1972,57 @@ Future<T> forwardError(Future<T> f, Promise<Void> target, ExplicitVoid = {}) {
 		}
 		throw;
 	}
+}
+
+template <class T>
+Future<T> forwardError(Future<T> f, Promise<Void> target) {
+	if (!f.isReady()) {
+		return forwardErrorSlow(std::move(f), std::move(target));
+	}
+	if (f.isError()) {
+		Error error = f.getError();
+		if (error.code() != error_code_actor_cancelled && target.canBeSet()) {
+			target.sendError(error);
+		}
+	}
+	return f;
+}
+
+TEST_CASE("/fdbserver/kvstore/forwardError") {
+	{
+		Promise<Void> target;
+		Future<int> result = forwardError(Future<int>(42), target);
+		ASSERT(result.isReady() && !result.isError());
+		ASSERT_EQ(result.get(), 42);
+		ASSERT(target.canBeSet());
+	}
+	{
+		Promise<Void> target;
+		Future<Void> error = target.getFuture();
+		Future<int> result = forwardError(Future<int>(io_error()), target);
+		ASSERT(result.isError());
+		ASSERT(error.isError());
+		ASSERT_EQ(error.getError().code(), error_code_io_error);
+	}
+	{
+		Promise<int> source;
+		Promise<Void> target;
+		Future<Void> error = target.getFuture();
+		Future<int> result = forwardError(source.getFuture(), target);
+		ASSERT(!result.isReady());
+		source.sendError(io_error());
+		ASSERT(result.isError());
+		ASSERT(error.isError());
+		ASSERT_EQ(error.getError().code(), error_code_io_error);
+	}
+	{
+		Promise<int> source;
+		Promise<Void> target;
+		Future<int> result = forwardError(source.getFuture(), target);
+		result.cancel();
+		ASSERT(target.canBeSet());
+	}
+	return Void();
 }
 
 constexpr int initialVersion = invalidVersion;
@@ -1932,8 +2044,54 @@ public:
 	using VersionToPageMapT = std::map<Version, LogicalPageID>;
 	using PageToVersionedMapT = std::unordered_map<LogicalPageID, VersionToPageMapT>;
 	struct PageCacheEntry {
+		template <bool ReadOnly>
+		using PageFuture =
+		    std::conditional_t<ReadOnly, Future<Reference<const ArenaPage>>, Future<Reference<ArenaPage>>>;
+
 		Future<Reference<ArenaPage>> readFuture;
+		Future<Reference<const ArenaPage>> readOnlyFuture;
 		Future<Void> writeFuture;
+		Future<Void> durableFuture = Future<Void>(Void());
+
+		static Future<Reference<const ArenaPage>> makeReadOnlyFutureSlow(Future<Reference<ArenaPage>> future) {
+			Reference<ArenaPage> page = co_await future;
+			co_return Reference<const ArenaPage>(std::move(page));
+		}
+
+		template <bool ReadOnly>
+		static PageFuture<ReadOnly> makePageFuture(Future<Reference<ArenaPage>> future) {
+			if constexpr (!ReadOnly) {
+				return future;
+			} else {
+				if (!future.isReady()) {
+					return makeReadOnlyFutureSlow(std::move(future));
+				}
+				if (future.isError()) {
+					return Future<Reference<const ArenaPage>>(future.getError());
+				}
+				return Future<Reference<const ArenaPage>>(Reference<const ArenaPage>(future.get()));
+			}
+		}
+
+		template <bool ReadOnly>
+		PageFuture<ReadOnly> getReadFuture() {
+			if constexpr (!ReadOnly) {
+				return readFuture;
+			} else {
+				if (!readFuture.isReady()) {
+					return makeReadOnlyFutureSlow(readFuture);
+				}
+				if (!readOnlyFuture.isValid()) {
+					readOnlyFuture = makePageFuture<true>(readFuture);
+				}
+				return readOnlyFuture;
+			}
+		}
+
+		void setReadFuture(Future<Reference<ArenaPage>> future) {
+			readOnlyFuture = Future<Reference<const ArenaPage>>();
+			readFuture = std::move(future);
+		}
 
 		bool initialized() const { return readFuture.isValid(); }
 
@@ -1941,18 +2099,21 @@ public:
 
 		bool writing() const { return !writeFuture.isReady(); }
 
-		bool evictable() const {
-			// Don't evict if a page is still being read or written
-			return !reading() && !writing();
-		}
+		bool pendingDurable() const { return !durableFuture.isReady(); }
 
-		// Entry is evictable when its write and read futures are ready, even if they are
-		// errors, so any buffers they hold are no longer needed by the underlying file actors
-		Future<Void> onEvictable() const { return ready(readFuture) && ready(writeFuture); }
+		// A written page must stay cached until the write is durable, otherwise a read could go to disk and see the
+		// old or a partially written page
+		bool evictable() const { return !reading() && !writing() && !pendingDurable(); }
 
-		// Read and write futures are safe to cancel so just cancel them and return
+		// Write errors are propagated (callers can ignore them if needed), read errors are not, so failed reads can be
+		// retried once the entry ages out
+		Future<Void> onEvictable() const { return ready(readFuture) && writeFuture && durableFuture; }
+
+		// Read and write futures are safe to cancel so just cancel them and return. durableFuture is owned by the
+		// pager, so it is left alone.
 		Future<Void> cancel() {
 			writeFuture.cancel();
+			readOnlyFuture.cancel();
 			readFuture.cancel();
 			return Void();
 		}
@@ -1978,9 +2139,9 @@ public:
 
 	struct RemappedPage {
 		enum Type { NONE = 'N', REMAP = 'R', FREE = 'F', DETACH = 'D' };
-		explicit(false) RemappedPage(Version v = invalidVersion,
-		                             LogicalPageID o = invalidLogicalPageID,
-		                             LogicalPageID n = invalidLogicalPageID)
+		explicit RemappedPage(Version v = invalidVersion,
+		                      LogicalPageID o = invalidLogicalPageID,
+		                      LogicalPageID n = invalidLogicalPageID)
 		  : version(v), originalPageID(o), newPageID(n) {}
 
 		Version version;
@@ -2042,8 +2203,14 @@ public:
 	    filename(filename), memoryOnly(memoryOnly), remapCleanupWindowBytes(remapCleanupWindowBytes),
 	    concurrentExtentReads(new FlowLock(concurrentExtentReads)) {
 
-		// This sets the page cache size for all PageCacheT instances using the same evictor
+		// This sets the page cache size and policy for all PageCacheT instances using the same evictor, so the last
+		// pager constructed wins. That only affects performance: both policies keep one eviction order, so switching
+		// never loses or reorders a cached page.
 		pageCache.evictor().sizeLimit = pageCacheBytes;
+		ASSERT_GE(SERVER_KNOBS->REDWOOD_PAGE_CACHE_CLOCK_MAX_SECOND_CHANCES, 0);
+		pageCache.evictor().setPolicy(SERVER_KNOBS->REDWOOD_PAGE_CACHE_CLOCK ? PageCacheT::Evictor::Policy::Clock
+		                                                                     : PageCacheT::Evictor::Policy::Lru,
+		                              SERVER_KNOBS->REDWOOD_PAGE_CACHE_CLOCK_MAX_SECOND_CHANCES);
 
 		g_redwoodMetrics.ioLock = ioLock.getPtr();
 		if (!g_redwoodMetricsActor.isValid()) {
@@ -2255,6 +2422,7 @@ public:
 						             remaps.size(),
 						             self->remapQueue.numEntries);
 						for (auto& r : remaps) {
+							ASSERT_LE(r.version, self->header.committedVersion);
 							self->remappedPages[r.originalPageID][r.version] = r.newPageID;
 						}
 					} else if (res.index() == 1) {
@@ -2656,6 +2824,8 @@ public:
 			// Wait for the outstanding read to finish, then start the write
 			cacheEntry.writeFuture =
 			    writePhysicalPageAfter(this, success(cacheEntry.readFuture), reason, level, pageIDs, data);
+			// Track the delayed write now, or a commit could write a header before it is issued
+			operations.push_back(cacheEntry.writeFuture);
 		}
 
 		// If the page is being written, wait for this write before issuing the new write to ensure the
@@ -2664,12 +2834,17 @@ public:
 			// This is very unlikely, maybe impossible in the current pager use cases
 			// Wait for the previous write to finish, then start new write
 			cacheEntry.writeFuture = writePhysicalPageAfter(this, cacheEntry.writeFuture, reason, level, pageIDs, data);
+			operations.push_back(cacheEntry.writeFuture);
 		} else {
 			cacheEntry.writeFuture = detach(writePhysicalPage(reason, level, pageIDs, data));
 		}
 
+		// The page may already be readable (e.g. a remap cleanup that isn't committed yet), and until the next sync
+		// this entry is the only copy of the new contents, so pin it until then
+		cacheEntry.durableFuture = nextPageFileSync.getFuture();
+
 		// Always update the page contents immediately regardless of what happened above.
-		cacheEntry.readFuture = data;
+		cacheEntry.setReadFuture(data);
 	}
 
 	Future<LogicalPageID> atomicUpdatePage(PagerEventReasons reason,
@@ -2891,6 +3066,7 @@ public:
 		// TODO:  Could a dispatched read try to write to page after it has been destroyed if this actor is cancelled?
 		int blockSize = self->physicalPageSize;
 		std::vector<Future<int>> reads;
+		reads.reserve(pageIDs.size());
 		for (int i = 0; i < pageIDs.size(); ++i) {
 			reads.push_back(
 			    readPhysicalBlock(self, page, i * blockSize, blockSize, ((int64_t)pageIDs[i]) * blockSize, priority));
@@ -2945,6 +3121,16 @@ public:
 	                                      int priority,
 	                                      bool cacheable,
 	                                      bool noHit) override {
+		return readPageImpl<false>(reason, level, pageID, priority, cacheable, noHit);
+	}
+
+	template <bool ReadOnly>
+	PageCacheEntry::PageFuture<ReadOnly> readPageImpl(PagerEventReasons reason,
+	                                                  unsigned int level,
+	                                                  PhysicalPageID pageID,
+	                                                  int priority,
+	                                                  bool cacheable,
+	                                                  bool noHit) {
 		// Use cached page if present, without triggering a cache hit.
 		// Otherwise, read the page and return it but don't add it to the cache
 		debug_printf("DWALPager(%s) op=read %s reason=%s  noHit=%d\n",
@@ -2960,11 +3146,12 @@ public:
 			if (pCacheEntry != nullptr) {
 				++g_redwoodMetrics.metric.pagerProbeHit;
 				debug_printf("DWALPager(%s) op=readUncachedHit %s\n", filename.c_str(), toString(pageID).c_str());
-				return pCacheEntry->readFuture;
+				return pCacheEntry->getReadFuture<ReadOnly>();
 			}
 			++g_redwoodMetrics.metric.pagerProbeMiss;
 			debug_printf("DWALPager(%s) op=readUncachedMiss %s\n", filename.c_str(), toString(pageID).c_str());
-			return forwardError(readPhysicalPage(this, pageID, priority, false, reason), errorPromise);
+			return PageCacheEntry::makePageFuture<ReadOnly>(
+			    forwardError(readPhysicalPage(this, pageID, priority, false, reason), errorPromise));
 		}
 		PageCacheEntry& cacheEntry = pageCache.get(pageID, physicalPageSize, noHit);
 		debug_printf("DWALPager(%s) op=read %s cached=%d reading=%d writing=%d noHit=%d\n",
@@ -2976,7 +3163,8 @@ public:
 		             noHit);
 		if (!cacheEntry.initialized()) {
 			debug_printf("DWALPager(%s) issuing actual read of %s\n", filename.c_str(), toString(pageID).c_str());
-			cacheEntry.readFuture = forwardError(readPhysicalPage(this, pageID, priority, false, reason), errorPromise);
+			cacheEntry.setReadFuture(
+			    forwardError(readPhysicalPage(this, pageID, priority, false, reason), errorPromise));
 			cacheEntry.writeFuture = Void();
 
 			++g_redwoodMetrics.metric.pagerCacheMiss;
@@ -2985,7 +3173,7 @@ public:
 			++g_redwoodMetrics.metric.pagerCacheHit;
 			eventReasons.addEventReason(PagerEvents::CacheHit, reason);
 		}
-		return cacheEntry.readFuture;
+		return cacheEntry.getReadFuture<ReadOnly>();
 	}
 
 	Future<Reference<ArenaPage>> readMultiPage(PagerEventReasons reason,
@@ -2994,6 +3182,16 @@ public:
 	                                           int priority,
 	                                           bool cacheable,
 	                                           bool noHit) override {
+		return readMultiPageImpl<false>(reason, level, pageIDs, priority, cacheable, noHit);
+	}
+
+	template <bool ReadOnly>
+	PageCacheEntry::PageFuture<ReadOnly> readMultiPageImpl(PagerEventReasons reason,
+	                                                       unsigned int level,
+	                                                       VectorRef<PhysicalPageID> pageIDs,
+	                                                       int priority,
+	                                                       bool cacheable,
+	                                                       bool noHit) {
 		// Use cached page if present, without triggering a cache hit.
 		// Otherwise, read the page and return it but don't add it to the cache
 		debug_printf("DWALPager(%s) op=read %s reason=%s noHit=%d\n",
@@ -3009,11 +3207,12 @@ public:
 			if (pCacheEntry != nullptr) {
 				++g_redwoodMetrics.metric.pagerProbeHit;
 				debug_printf("DWALPager(%s) op=readUncachedHit %s\n", filename.c_str(), toString(pageIDs).c_str());
-				return pCacheEntry->readFuture;
+				return pCacheEntry->getReadFuture<ReadOnly>();
 			}
 			++g_redwoodMetrics.metric.pagerProbeMiss;
 			debug_printf("DWALPager(%s) op=readUncachedMiss %s\n", filename.c_str(), toString(pageIDs).c_str());
-			return forwardError(readPhysicalMultiPage(this, pageIDs, priority, reason), errorPromise);
+			return PageCacheEntry::makePageFuture<ReadOnly>(
+			    forwardError(readPhysicalMultiPage(this, pageIDs, priority, reason), errorPromise));
 		}
 
 		PageCacheEntry& cacheEntry = pageCache.get(pageIDs.front(), pageIDs.size() * physicalPageSize, noHit);
@@ -3026,7 +3225,8 @@ public:
 		             noHit);
 		if (!cacheEntry.initialized()) {
 			debug_printf("DWALPager(%s) issuing actual read of %s\n", filename.c_str(), toString(pageIDs).c_str());
-			cacheEntry.readFuture = forwardError(readPhysicalMultiPage(this, pageIDs, priority, reason), errorPromise);
+			cacheEntry.setReadFuture(
+			    forwardError(readPhysicalMultiPage(this, pageIDs, priority, reason), errorPromise));
 			cacheEntry.writeFuture = Void();
 
 			++g_redwoodMetrics.metric.pagerCacheMiss;
@@ -3035,7 +3235,7 @@ public:
 			++g_redwoodMetrics.metric.pagerCacheHit;
 			eventReasons.addEventReason(PagerEvents::CacheHit, reason);
 		}
-		return cacheEntry.readFuture;
+		return cacheEntry.getReadFuture<ReadOnly>();
 	}
 
 	PhysicalPageID getPhysicalPageID(LogicalPageID pageID, Version v) {
@@ -3068,15 +3268,24 @@ public:
 		return (PhysicalPageID)pageID;
 	}
 
-	Future<Reference<ArenaPage>> readPageAtVersion(PagerEventReasons reason,
-	                                               unsigned int level,
-	                                               LogicalPageID logicalID,
-	                                               int priority,
-	                                               Version v,
-	                                               bool cacheable,
-	                                               bool noHit) {
+	Future<Reference<const ArenaPage>> readPageAtVersion(PagerEventReasons reason,
+	                                                     unsigned int level,
+	                                                     LogicalPageID logicalID,
+	                                                     int priority,
+	                                                     Version v,
+	                                                     bool cacheable,
+	                                                     bool noHit) {
 		PhysicalPageID physicalID = getPhysicalPageID(logicalID, v);
-		return readPage(reason, level, physicalID, priority, cacheable, noHit);
+		return readPageImpl<true>(reason, level, physicalID, priority, cacheable, noHit);
+	}
+
+	Future<Reference<const ArenaPage>> readMultiPageAtSnapshot(PagerEventReasons reason,
+	                                                           unsigned int level,
+	                                                           VectorRef<PhysicalPageID> pageIDs,
+	                                                           int priority,
+	                                                           bool cacheable,
+	                                                           bool noHit) {
+		return readMultiPageImpl<true>(reason, level, pageIDs, priority, cacheable, noHit);
 	}
 
 	void releaseExtentReadLock() override { concurrentExtentReads->release(); }
@@ -3193,8 +3402,8 @@ public:
 		PageCacheEntry& cacheEntry = extentCache.get(pageID, 1);
 		if (!cacheEntry.initialized()) {
 			cacheEntry.writeFuture = Void();
-			cacheEntry.readFuture =
-			    forwardError(readPhysicalExtent(this, (PhysicalPageID)pageID, readSize), errorPromise);
+			cacheEntry.setReadFuture(
+			    forwardError(readPhysicalExtent(this, (PhysicalPageID)pageID, readSize), errorPromise));
 			debug_printf("DWALPager(%s) Set the cacheEntry readFuture for page: %s\n",
 			             filename.c_str(),
 			             toString(pageID).c_str());
@@ -3551,7 +3760,7 @@ public:
 		// For a newly created file, we do not want the file to be seen on the filesystem until after the first Sync 2,
 		// so skip Sync 1 for uninitialized files.
 		if (!self->memoryOnly && self->fileInitialized) {
-			co_await self->pageFile->sync();
+			co_await self->syncPageFile();
 			debug_printf("DWALPager(%s) commit version %" PRId64 " sync 1\n",
 			             self->filename.c_str(),
 			             self->header.committedVersion);
@@ -3566,8 +3775,8 @@ public:
 
 		// Update the primary header page and sync again to make the new commit durable.  If this fails on a new file
 		// the file will not exist, if it fails on an existing file the file will recover to the previous commit.
+		co_await self->syncPageFile();
 		if (!self->memoryOnly) {
-			co_await self->pageFile->sync();
 			debug_printf("DWALPager(%s) commit version %" PRId64 " sync 2\n",
 			             self->filename.c_str(),
 			             self->header.committedVersion);
@@ -3595,6 +3804,17 @@ public:
 		self->pageCache.flushPrioritizedEvictions();
 	}
 
+	// Also unpins the cache entries written before the sync (see updatePage). Memory-only mode has nothing to sync but
+	// still unpins.
+	Future<Void> syncPageFile() {
+		if (!memoryOnly) {
+			co_await pageFile->sync();
+		}
+		Promise<Void> synced;
+		synced.swap(nextPageFileSync);
+		synced.send(Void());
+	}
+
 	Future<Void> commit(Version v, Value commitRecord) override {
 		// Can't have more than one commit outstanding.
 		ASSERT(commitFuture.isReady());
@@ -3616,7 +3836,9 @@ public:
 
 		// The next section explicitly cancels all pending operations held in the pager
 		debug_printf("DWALPager(%s) shutdown kill ioLock\n", self->filename.c_str());
-		self->ioLock->halt();
+		// kill() rather than halt() so operations still queued for the lock fail instead of waiting forever, since
+		// shutdown waits for every operation below
+		self->ioLock->kill();
 
 		debug_printf("DWALPager(%s) shutdown cancel recovery\n", self->filename.c_str());
 		self->recoverFuture.cancel();
@@ -3633,10 +3855,11 @@ public:
 		self->fileExtension.cancel();
 		self->fileExtension = Future<Void>();
 
-		debug_printf("DWALPager(%s) shutdown cancel operations\n", self->filename.c_str());
-		for (auto& f : self->operations) {
-			f.cancel();
-		}
+		// Page writes are uncancellable, so cancelling them doesn't stop their I/O. If the file is reopened in this
+		// process, a write still in flight could land after the new instance's recovery writes and corrupt the file, so
+		// wait for every operation to finish (errors are fine) instead.
+		debug_printf("DWALPager(%s) shutdown wait for operations\n", self->filename.c_str());
+		co_await waitForAllReady(self->operations);
 		self->operations.clear();
 
 		debug_printf("DWALPager(%s) shutdown cancel queues\n", self->filename.c_str());
@@ -3895,6 +4118,7 @@ private:
 	bool remapCleanupStop;
 
 	Reference<IAsyncFile> pageFile;
+	Promise<Void> nextPageFileSync;
 
 	LogicalPageQueueT freeList;
 
@@ -3941,9 +4165,7 @@ public:
 	                                                   bool cacheable,
 	                                                   bool noHit) override {
 
-		Reference<ArenaPage> page =
-		    co_await pager->readPageAtVersion(reason, level, pageID, priority, version, cacheable, noHit);
-		co_return Reference<const ArenaPage>(std::move(page));
+		return pager->readPageAtVersion(reason, level, pageID, priority, version, cacheable, noHit);
 	}
 
 	Future<Reference<const ArenaPage>> getMultiPhysicalPage(PagerEventReasons reason,
@@ -3953,8 +4175,7 @@ public:
 	                                                        bool cacheable,
 	                                                        bool noHit) override {
 
-		Reference<ArenaPage> page = co_await pager->readMultiPage(reason, level, pageIDs, priority, cacheable, noHit);
-		co_return Reference<const ArenaPage>(std::move(page));
+		return pager->readMultiPageAtSnapshot(reason, level, pageIDs, priority, cacheable, noHit);
 	}
 
 	Key getMetaKey() const override { return metaKey; }
@@ -4971,10 +5192,18 @@ public:
 	static Future<int> incrementalLazyClear(VersionedBTree* self) {
 		ASSERT(self->m_lazyClearActor.isReady());
 		self->m_lazyClearStop = false;
+		self->m_lazyClearStopSignal = Promise<Void>();
 
 		// TODO: Is it contractually okay to always to read at the latest version?
 		Reference<IPagerSnapshot> snapshot = self->m_pager->getReadSnapshot(self->m_pager->getLastCommittedVersion());
 		int freedPages = 0;
+		TaskPriority const priority = g_network->getCurrentTask();
+		int yieldCount = 0;
+		int const yieldInterval = SERVER_KNOBS->REDWOOD_LAZY_CLEAR_YIELD_INTERVAL > 0
+		                              ? SERVER_KNOBS->REDWOOD_LAZY_CLEAR_YIELD_INTERVAL
+		                              : std::numeric_limits<int>::max();
+		int const maxPagesPerSecond = SERVER_KNOBS->REDWOOD_LAZY_CLEAR_MAX_PAGES_PER_SECOND;
+		double const startTime = now();
 
 		while (true) {
 			int toPop = SERVER_KNOBS->REDWOOD_LAZY_CLEAR_BATCH_SIZE_PAGES;
@@ -5051,6 +5280,23 @@ public:
 				freedPages += entry.pageID.size();
 				metrics.lazyClearFree += 1;
 				metrics.lazyClearFreeExt += entry.pageID.size() - 1;
+
+				// delay(0) only requeues behind ready tasks, so unpaced lazy clear holds off picking up requests and IO
+				// completions; sleep off any lead over the pace, unless a commit is waiting on this batch
+				double const ahead = maxPagesPerSecond > 0
+				                         ? static_cast<double>(freedPages) / maxPagesPerSecond - (now() - startTime)
+				                         : 0;
+				if (ahead > 0 && !self->m_lazyClearStop) {
+					CODE_PROBE(true, "Redwood lazy clear paced to its max pages per second");
+					yieldCount = 0;
+					auto const woke = co_await race(delay(ahead, priority), self->m_lazyClearStopSignal.getFuture());
+					CODE_PROBE(woke.index() == 1, "Redwood paced lazy clear woken early by a commit");
+				} else if (++yieldCount >= yieldInterval) {
+					// Freeing or queueing the hundreds of children of each internal page can cause slow tasks if not
+					// broken up
+					yieldCount = 0;
+					co_await delay(0, priority);
+				}
 			}
 
 			// Stop if
@@ -5219,7 +5465,7 @@ private:
 		// Clear
 		SingleKeyMutation() : op(MutationRef::ClearRange) {}
 		// Set
-		explicit(false) SingleKeyMutation(Value val) : op(MutationRef::SetValue), value(val) {}
+		explicit SingleKeyMutation(Value val) : op(MutationRef::SetValue), value(val) {}
 		// Atomic Op
 		SingleKeyMutation(MutationRef::Type op, Value val) : op(op), value(val) {}
 
@@ -5436,6 +5682,79 @@ private:
 	int64_t m_mutationCount;
 	DecodeBoundaryVerifier* m_pBoundaryVerifier;
 
+	// When used recursively in commitSubtree, neither node-local or commit-global counters actually succeed at breaking
+	// up the run loop reasonably. The only invariant that works is to count operations across the entire recursive
+	// execution, and have all subtree roots yield after execution if their recursive call also yielded.
+	class CommitYielder {
+	private:
+		int const interval_;
+
+		int count_{ 0 };
+		Future<Void> currentYield_;
+		// Yield at the priority the commit started at, not whatever priority a nested read left us running at
+		TaskPriority const priority_;
+
+		bool countAndCheck(int const weight) {
+			count_ += weight;
+			if (count_ >= interval_) {
+				count_ = 0;
+				if (check_yield()) {
+					return true;
+				}
+			}
+			return false;
+		}
+
+		// Page and record ops share one counter, so each op type's weight is the interval scaled by its own ops per
+		// yield. An ops per yield of 0 disables that op type, which is a weight of 0 so it never adds to the count.
+		static int weightFor(int const opsPerYield, int const interval) {
+			return opsPerYield > 0 ? interval / opsPerYield : 0;
+		}
+
+	public:
+		int const pageWeight;
+		int const recordWeight;
+
+		CommitYielder()
+		  : interval_(std::max(1, SERVER_KNOBS->REDWOOD_COMMIT_SUBTREE_PAGE_OPS_PER_YIELD) *
+		              std::max(1, SERVER_KNOBS->REDWOOD_COMMIT_SUBTREE_RECORD_OPS_PER_YIELD)),
+		    currentYield_(Void()), priority_(g_network->getCurrentTask()),
+		    pageWeight(weightFor(SERVER_KNOBS->REDWOOD_COMMIT_SUBTREE_PAGE_OPS_PER_YIELD, interval_)),
+		    recordWeight(weightFor(SERVER_KNOBS->REDWOOD_COMMIT_SUBTREE_RECORD_OPS_PER_YIELD, interval_)) {}
+
+		// We just did some expensive work, check if we should yield
+		bool shouldYield(int weight) {
+			if (currentYield_.isReady() && countAndCheck(weight)) {
+				currentYield_ = delay(0, priority_);
+			}
+			// A yield in flight was started by this or a nested frame, everything up the recursion waits for it.
+			return !currentYield_.isReady();
+		}
+
+		Future<Void> waitCurrentYield() const { return currentYield_; }
+
+		// We just did some expensive work, IF the current future is ready (completed synchronously without yielding).
+		template <class T>
+		inline Future<T> maybeYieldIfReady(Future<T> const& f, int const weight) {
+			// An unready future will suspend on its own, and an errored one must keep throwing from the same place.
+			if (!f.isReady() || f.isError()) {
+				return f;
+			}
+			if (currentYield_.isReady()) {
+				if (countAndCheck(weight)) {
+					currentYield_ = delay(0, priority_);
+				} else {
+					return f;
+				}
+			}
+			if constexpr (std::is_same_v<T, Void>) {
+				return currentYield_;
+			} else {
+				return tag(currentYield_, f.get());
+			}
+		}
+	};
+
 	struct CommitBatch {
 		Version readVersion;
 		Version writeVersion;
@@ -5443,6 +5762,7 @@ private:
 		std::unique_ptr<MutationBuffer> mutations;
 		int64_t mutationCount;
 		Reference<IPagerSnapshot> snapshot;
+		CommitYielder commitYielder;
 	};
 
 	Version m_newOldestVersion;
@@ -5458,6 +5778,8 @@ private:
 	LazyClearQueueT m_lazyClearQueue;
 	Future<int> m_lazyClearActor;
 	bool m_lazyClearStop;
+	// Fired with m_lazyClearStop so a paced lazy clear wakes from its sleep instead of holding up the commit
+	Promise<Void> m_lazyClearStopSignal;
 
 	// Describes a range of a vector of records that should be built into a single BTreePage
 	struct PageToBuild {
@@ -5587,11 +5909,12 @@ private:
 	};
 
 	// Scans a vector of records and decides on page split points, returning a vector of 1+ pages to build
-	std::vector<PageToBuild> splitPages(const RedwoodRecordRef* lowerBound,
-	                                    const RedwoodRecordRef* upperBound,
-	                                    int prefixLen,
-	                                    VectorRef<RedwoodRecordRef> records,
-	                                    unsigned int height) {
+	Future<std::vector<PageToBuild>> splitPages(CommitYielder* commitYielder,
+	                                            const RedwoodRecordRef* lowerBound,
+	                                            const RedwoodRecordRef* upperBound,
+	                                            int prefixLen,
+	                                            VectorRef<RedwoodRecordRef> records,
+	                                            unsigned int height) {
 
 		debug_printf("splitPages height=%d records=%d\n\tlowerBound=%s\n\tupperBound=%s\n",
 		             height,
@@ -5616,6 +5939,9 @@ private:
 		deltaSizes.back() = records.back().deltaSize(*upperBound, prefixLen, true);
 		for (int i = 1; i < records.size(); ++i) {
 			deltaSizes[i] = records[i].deltaSize(records[i - 1], prefixLen, true);
+			if (commitYielder->shouldYield(commitYielder->recordWeight)) {
+				co_await commitYielder->waitCurrentYield();
+			}
 		}
 
 		PageToBuild p(0, m_blockSize, m_encodingType, height, splitByDomain);
@@ -5638,6 +5964,11 @@ private:
 				p.finish();
 				pages.push_back(p);
 				p = p.next();
+
+				// yield for some complete processed page even across subtrees
+				if (commitYielder->shouldYield(commitYielder->pageWeight)) {
+					co_await commitYielder->waitCurrentYield();
+				}
 			} else {
 				i++;
 			}
@@ -5669,11 +6000,12 @@ private:
 			}
 		}
 
-		return pages;
+		co_return pages;
 	}
 
 	// Writes entries to 1 or more pages and return a vector of boundary keys with their ArenaPage(s)
 	static Future<Standalone<VectorRef<RedwoodRecordRef>>> writePages(VersionedBTree* self,
+	                                                                  CommitYielder* commitYielder,
 	                                                                  const RedwoodRecordRef* lowerBound,
 	                                                                  const RedwoodRecordRef* upperBound,
 	                                                                  VectorRef<RedwoodRecordRef> entries,
@@ -5688,14 +6020,14 @@ private:
 		// All records share the prefix shared by the lower and upper boundaries
 		int prefixLen = lowerBound->getCommonPrefixLen(*upperBound);
 
-		std::vector<PageToBuild> pagesToBuild = self->splitPages(lowerBound, upperBound, prefixLen, entries, height);
+		std::vector<PageToBuild> pagesToBuild =
+		    co_await self->splitPages(commitYielder, lowerBound, upperBound, prefixLen, entries, height);
 		ASSERT(!pagesToBuild.empty());
 		debug_printf("splitPages returning %s\n", toString(pagesToBuild).c_str());
 
 		// Lower bound of the page being added to
 		RedwoodRecordRef pageLowerBound = lowerBound->withoutValue();
 		RedwoodRecordRef pageUpperBound;
-		int sinceYield = 0;
 
 		for (int pageIndex = 0; pageIndex < pagesToBuild.size(); ++pageIndex) {
 			PageToBuild* p = &pagesToBuild[pageIndex];
@@ -5763,6 +6095,12 @@ private:
 			             p->usedBytes());
 			int written = btPage->tree()->build(
 			    deltaTreeSpace, &entries[p->startIndex], &entries[p->endIndex()], &pageLowerBound, &pageUpperBound);
+
+			// Weight by count * recordWeight instead of page weight, since page build is much more expensive for
+			// internal pages with lots of records than leaf pages with a couple records.
+			if (commitYielder->shouldYield(p->count * commitYielder->recordWeight)) {
+				co_await commitYielder->waitCurrentYield();
+			}
 
 			if (written > deltaTreeSpace) {
 				debug_printf("ERROR:  Wrote %d bytes to page %s deltaTreeSpace=%d\n",
@@ -5838,9 +6176,8 @@ private:
 				    self->m_pBoundaryVerifier->update(childPageID, v, pageLowerBound.key, pageUpperBound.key, height));
 			}
 
-			if (++sinceYield > 100) {
-				sinceYield = 0;
-				co_await yield();
+			if (commitYielder->shouldYield(commitYielder->pageWeight)) {
+				co_await commitYielder->waitCurrentYield();
 			}
 
 			if (REDWOOD_DEBUG) {
@@ -5874,6 +6211,7 @@ private:
 	// until there is only 1 root records which is small enough to fit in the BTree commit header.
 	static Future<Standalone<VectorRef<RedwoodRecordRef>>> buildNewRootsIfNeeded(
 	    VersionedBTree* self,
+	    CommitYielder* commitYielder,
 	    Version version,
 	    Standalone<VectorRef<RedwoodRecordRef>> records,
 	    unsigned int height) {
@@ -5890,8 +6228,15 @@ private:
 			ASSERT(height < 0xf0);
 			self->m_header.height = ++height;
 			ASSERT(height < std::numeric_limits<int8_t>::max());
-			Standalone<VectorRef<RedwoodRecordRef>> newRecords = co_await writePages(
-			    self, &dbBegin, &dbEnd, records, height, version, BTreeNodeLinkRef(), invalidLogicalPageID);
+			Standalone<VectorRef<RedwoodRecordRef>> newRecords = co_await writePages(self,
+			                                                                         commitYielder,
+			                                                                         &dbBegin,
+			                                                                         &dbEnd,
+			                                                                         records,
+			                                                                         height,
+			                                                                         version,
+			                                                                         BTreeNodeLinkRef(),
+			                                                                         invalidLogicalPageID);
 			debug_printf("Wrote a new root level at version %" PRId64 " height %d size %d pages\n",
 			             version,
 			             height,
@@ -5900,6 +6245,22 @@ private:
 		}
 
 		co_return records;
+	}
+
+	static void recordPageRead(const Reference<const ArenaPage>& page, int pageReadExt) {
+		const BTreePage* btPage = (const BTreePage*)page->data();
+		auto& metrics = g_redwoodMetrics.level(btPage->height).metrics;
+		metrics.pageRead += 1;
+		metrics.pageReadExt += pageReadExt;
+	}
+
+	static Future<Reference<const ArenaPage>> finishReadPage(Future<Reference<const ArenaPage>> pageFuture,
+	                                                         BTreeNodeLink id,
+	                                                         Version snapshotVersion) {
+		Reference<const ArenaPage> page = co_await pageFuture;
+		debug_printf("readPage() op=readComplete %s @%" PRId64 " \n", toString(id).c_str(), snapshotVersion);
+		recordPageRead(page, id.size() - 1);
+		co_return page;
 	}
 
 	static Future<Reference<const ArenaPage>> readPage(VersionedBTree* self,
@@ -5916,24 +6277,24 @@ private:
 		             toString(id).c_str(),
 		             snapshot->getVersion());
 
-		Reference<const ArenaPage> page;
+		Future<Reference<const ArenaPage>> pageFuture;
 		if (id.size() == 1) {
-			Reference<const ArenaPage> p =
-			    co_await snapshot->getPhysicalPage(reason, level, id.front(), priority, cacheable, false);
-			page = std::move(p);
+			pageFuture = snapshot->getPhysicalPage(reason, level, id.front(), priority, cacheable, false);
 		} else {
 			ASSERT(!id.empty());
-			Reference<const ArenaPage> p =
-			    co_await snapshot->getMultiPhysicalPage(reason, level, id, priority, cacheable, false);
-			page = std::move(p);
+			pageFuture = snapshot->getMultiPhysicalPage(reason, level, id, priority, cacheable, false);
 		}
-		debug_printf("readPage() op=readComplete %s @%" PRId64 " \n", toString(id).c_str(), snapshot->getVersion());
-		const BTreePage* btPage = (const BTreePage*)page->data();
-		auto& metrics = g_redwoodMetrics.level(btPage->height).metrics;
-		metrics.pageRead += 1;
-		metrics.pageReadExt += (id.size() - 1);
 
-		co_return page;
+		if (pageFuture.isReady()) {
+			if (!pageFuture.isError()) {
+				debug_printf(
+				    "readPage() op=readComplete %s @%" PRId64 " \n", toString(id).c_str(), snapshot->getVersion());
+				recordPageRead(pageFuture.get(), id.size() - 1);
+			}
+			return pageFuture;
+		}
+
+		return finishReadPage(std::move(pageFuture), id, snapshot->getVersion());
 	}
 
 	// Get cursor into a BTree node, creating decode cache from boundaries if needed
@@ -6423,8 +6784,9 @@ private:
 			}
 		}
 
-		Reference<const ArenaPage> page = co_await readPage(
-		    self, PagerEventReasons::Commit, height, batch->snapshot.getPtr(), rootID, height, false, true);
+		Reference<const ArenaPage> page = co_await batch->commitYielder.maybeYieldIfReady(
+		    readPage(self, PagerEventReasons::Commit, height, batch->snapshot.getPtr(), rootID, height, false, true),
+		    batch->commitYielder.pageWeight);
 
 		// If the page exists in the cache, it must be copied before modification.
 		// That copy will be referenced by pageCopy, as page must stay in scope in case anything references its
@@ -6612,6 +6974,10 @@ private:
 					}
 				}
 
+				if (batch->commitYielder.shouldYield(batch->commitYielder.recordWeight)) {
+					co_await batch->commitYielder.waitCurrentYield();
+				}
+
 				// Before advancing the iterator, get whether or not the records in the following range must be removed
 				bool remove = mBegin.mutation().clearAfterBoundary;
 				// Advance to the next boundary because we need to know the end key for the current range.
@@ -6725,12 +7091,14 @@ private:
 					debug_print(addPrefix(context, update->toString()));
 				} else {
 					// Otherwise update it.
-					BTreeNodeLinkRef newID = co_await self->updateBTreePage(self,
-					                                                        rootID,
-					                                                        parentID,
-					                                                        &update->newLinks.arena(),
-					                                                        pageCopy.castTo<ArenaPage>(),
-					                                                        batch->writeVersion);
+					BTreeNodeLinkRef newID = co_await batch->commitYielder.maybeYieldIfReady(
+					    self->updateBTreePage(self,
+					                          rootID,
+					                          parentID,
+					                          &update->newLinks.arena(),
+					                          pageCopy.castTo<ArenaPage>(),
+					                          batch->writeVersion),
+					    batch->commitYielder.pageWeight);
 
 					debug_printf("%s Leaf node updated in-place at version %s, new contents:\n",
 					             context.c_str(),
@@ -6761,6 +7129,7 @@ private:
 
 			// Rebuild new page(s).
 			Standalone<VectorRef<RedwoodRecordRef>> entries = co_await writePages(self,
+			                                                                      &batch->commitYielder,
 			                                                                      &update->subtreeLowerBound,
 			                                                                      &update->subtreeUpperBound,
 			                                                                      merged,
@@ -6943,6 +7312,13 @@ private:
 
 				recursions.push_back(
 				    self->commitSubtree(self, batch, pageID, rootID.front(), height - 1, mBegin, mEnd, &u));
+
+				// This callsite doesn't do any work itself, but we need to join any yields that any of our child
+				// commitSubtree's started.
+				if (batch->commitYielder.shouldYield(0)) {
+					CODE_PROBE(true, "Redwood commitSubtree yield between child subtree commits");
+					co_await batch->commitYielder.waitCurrentYield();
+				}
 			}
 
 			debug_printf("%s Recursions from internal page started. pageSize=%d level=%d children=%d slices=%zu "
@@ -7074,12 +7450,14 @@ private:
 							}
 						}
 
-						BTreeNodeLinkRef newID = co_await self->updateBTreePage(self,
-						                                                        rootID,
-						                                                        parentID,
-						                                                        &update->newLinks.arena(),
-						                                                        pageCopy.castTo<ArenaPage>(),
-						                                                        batch->writeVersion);
+						BTreeNodeLinkRef newID = co_await batch->commitYielder.maybeYieldIfReady(
+						    self->updateBTreePage(self,
+						                          rootID,
+						                          parentID,
+						                          &update->newLinks.arena(),
+						                          pageCopy.castTo<ArenaPage>(),
+						                          batch->writeVersion),
+						    batch->commitYielder.pageWeight);
 						debug_printf(
 						    "%s commitSubtree(): Internal node updated in-place at version %s, new contents:\n",
 						    context.c_str(),
@@ -7132,6 +7510,7 @@ private:
 						}
 						Standalone<VectorRef<RedwoodRecordRef>> newChildEntries =
 						    co_await writePages(self,
+						                        &batch->commitYielder,
 						                        &update->subtreeLowerBound,
 						                        &update->subtreeUpperBound,
 						                        modifier.rebuild,
@@ -7239,8 +7618,12 @@ private:
 				Standalone<VectorRef<RedwoodRecordRef>> newRootRecords(commitState->all.newLinks,
 				                                                       commitState->all.newLinks.arena());
 				// Build new root levels if there are multiple new root records or if the root pointer is too large
-				Standalone<VectorRef<RedwoodRecordRef>> newRootPage = co_await buildNewRootsIfNeeded(
-				    self, commitState->batch.writeVersion, newRootRecords, self->m_header.height);
+				Standalone<VectorRef<RedwoodRecordRef>> newRootPage =
+				    co_await buildNewRootsIfNeeded(self,
+				                                   &commitState->batch.commitYielder,
+				                                   commitState->batch.writeVersion,
+				                                   newRootRecords,
+				                                   self->m_header.height);
 				commitState->rootNodeLink = newRootPage.front().getChildPage();
 			}
 		}
@@ -7249,6 +7632,9 @@ private:
 		self->m_header.root = commitState->rootNodeLink;
 
 		self->m_lazyClearStop = true;
+		if (!self->m_lazyClearStopSignal.isSet()) {
+			self->m_lazyClearStopSignal.send(Void());
+		}
 		co_await self->m_lazyClearActor;
 		debug_printf("Lazy delete freed %u pages\n", self->m_lazyClearActor.get());
 
@@ -7288,7 +7674,7 @@ public:
 		std::vector<PathEntry> path;
 
 	public:
-		BTreeCursor() : reason(PagerEventReasons::MAXEVENTREASONS) {}
+		BTreeCursor() : reason(PagerEventReasons::MAXEVENTREASONS), btree(nullptr), valid(false) {}
 
 		bool initialized() const { return pager.isValid(); }
 		bool isValid() const { return valid; }
@@ -7338,43 +7724,78 @@ public:
 		PathEntry& back() { return path.back(); }
 		void popPath() { path.pop_back(); }
 
-		Future<Void> pushPage(const BTreePage::BinaryTree::Cursor& link) {
-			debug_printf("pushPage(link=%s)\n", link.get().toString(false).c_str());
-			BTreePage::BinaryTree::Cursor linkCopy = link;
-			Reference<const ArenaPage> p =
-			    co_await readPage(btree,
-			                      reason,
-			                      path.back().btPage()->height - 1,
-			                      pager.getPtr(),
-			                      linkCopy.get().getChildPage(),
-			                      ioMaxPriority,
-			                      false,
-			                      !options.present() || options.get().cacheResult || path.back().btPage()->height != 2);
-			BTreePage::BinaryTree::Cursor cursor = btree->getCursor(p.getPtr(), linkCopy);
+		void appendChildPage(const BTreePage::BinaryTree::Cursor& link, Reference<const ArenaPage> page) {
+			BTreePage::BinaryTree::Cursor cursor = btree->getCursor(page.getPtr(), link);
 #if REDWOOD_DEBUG
-			path.push_back({ p, cursor, linkCopy.get().getChildPage() });
+			path.push_back({ std::move(page), cursor, link.get().getChildPage() });
 #else
-			path.push_back({ p, cursor });
+			path.push_back({ std::move(page), cursor });
 #endif
 
 			if (btree->m_pBoundaryVerifier != nullptr) {
-				ASSERT(btree->m_pBoundaryVerifier->verify(linkCopy.get().getChildPage().front(),
+				ASSERT(btree->m_pBoundaryVerifier->verify(link.get().getChildPage().front(),
 				                                          pager->getVersion(),
-				                                          linkCopy.get().key,
-				                                          linkCopy.next().getOrUpperBound().key,
+				                                          link.get().key,
+				                                          link.next().getOrUpperBound().key,
 				                                          cursor));
 			}
 		}
 
+		Future<Void> pushChildPageSlow(Future<Reference<const ArenaPage>> pageFuture,
+		                               BTreePage::BinaryTree::Cursor link) {
+			Reference<const ArenaPage> page = co_await pageFuture;
+			appendChildPage(link, std::move(page));
+		}
+
+		Future<Void> pushPage(const BTreePage::BinaryTree::Cursor& link) {
+			debug_printf("pushPage(link=%s)\n", link.get().toString(false).c_str());
+			BTreePage::BinaryTree::Cursor linkCopy = link;
+			Future<Reference<const ArenaPage>> pageFuture =
+			    readPage(btree,
+			             reason,
+			             path.back().btPage()->height - 1,
+			             pager.getPtr(),
+			             linkCopy.get().getChildPage(),
+			             ioMaxPriority,
+			             false,
+			             !options.present() || options.get().cacheResult || path.back().btPage()->height != 2);
+			if (!pageFuture.isReady()) {
+				return pushChildPageSlow(std::move(pageFuture), linkCopy);
+			}
+			if (pageFuture.isError()) {
+				return pageFuture.getError();
+			}
+			appendChildPage(linkCopy, pageFuture.get());
+			return Void();
+		}
+
+		void appendRootPage(Reference<const ArenaPage> page, BTreeNodeLinkRef id) {
+#if REDWOOD_DEBUG
+			auto cursor = btree->getCursor(page.getPtr(), dbBegin, dbEnd);
+			path.push_back({ std::move(page), cursor, id });
+#else
+			auto cursor = btree->getCursor(page.getPtr(), dbBegin, dbEnd);
+			path.push_back({ std::move(page), cursor });
+#endif
+		}
+
+		Future<Void> pushRootPageSlow(Future<Reference<const ArenaPage>> pageFuture, BTreeNodeLink id) {
+			Reference<const ArenaPage> page = co_await pageFuture;
+			appendRootPage(std::move(page), id);
+		}
+
 		Future<Void> pushPage(BTreeNodeLinkRef id) {
 			debug_printf("pushPage(root=%s)\n", ::toString(id).c_str());
-			Reference<const ArenaPage> p = co_await readPage(
-			    btree, reason, btree->m_header.height, pager.getPtr(), id, ioMaxPriority, false, true);
-#if REDWOOD_DEBUG
-			path.push_back({ p, btree->getCursor(p.getPtr(), dbBegin, dbEnd), id });
-#else
-			path.push_back({ p, btree->getCursor(p.getPtr(), dbBegin, dbEnd) });
-#endif
+			Future<Reference<const ArenaPage>> pageFuture =
+			    readPage(btree, reason, btree->m_header.height, pager.getPtr(), id, ioMaxPriority, false, true);
+			if (!pageFuture.isReady()) {
+				return pushRootPageSlow(std::move(pageFuture), id);
+			}
+			if (pageFuture.isError()) {
+				return pageFuture.getError();
+			}
+			appendRootPage(pageFuture.get(), id);
+			return Void();
 		}
 
 		// Initialize or reinitialize cursor
@@ -7386,7 +7807,7 @@ public:
 			btree = btree_in;
 			reason = reason_in;
 			options = options_in;
-			pager = pager_in;
+			pager = std::move(pager_in);
 			path.clear();
 			path.reserve(6);
 			valid = false;
@@ -7402,21 +7823,21 @@ public:
 		//     If there is a record in the tree > query then moveNext() will move to it.
 		// If non-zero is returned then the cursor is valid and the return value is logically equivalent
 		// to query.compare(cursor.get())
-		Future<int> seek_impl(BTreeCursor* self, RedwoodRecordRef query) {
+		Future<int> seek_impl(RedwoodRecordRef query) {
 			RedwoodRecordRef internalPageQuery = query.withMaxPageID();
-			self->path.resize(1);
-			debug_printf("seek(%s) start cursor = %s\n", query.toString().c_str(), self->toString().c_str());
+			this->path.resize(1);
+			debug_printf("seek(%s) start cursor = %s\n", query.toString().c_str(), this->toString().c_str());
 
 			while (true) {
-				auto& entry = self->path.back();
+				auto& entry = this->path.back();
 				if (entry.btPage()->isLeaf()) {
 					int cmp = entry.cursor.seek(query);
-					self->valid = entry.cursor.valid() && !entry.cursor.isErased();
+					this->valid = entry.cursor.valid() && !entry.cursor.isErased();
 					debug_printf("seek(%s) loop exit cmp=%d cursor=%s\n",
 					             query.toString().c_str(),
 					             cmp,
-					             self->toString().c_str());
-					co_return self->valid ? cmp : 0;
+					             this->toString().c_str());
+					co_return this->valid ? cmp : 0;
 				}
 
 				// Internal page, so seek to the branch where query must be
@@ -7425,29 +7846,66 @@ public:
 				// or it finds an entry with a null child page then query does not exist in the BTree.
 				if (entry.cursor.seekLessThan(internalPageQuery) && entry.cursor.get().value.present()) {
 					debug_printf(
-					    "seek(%s) loop seek success cursor=%s\n", query.toString().c_str(), self->toString().c_str());
-					Future<Void> f = self->pushPage(entry.cursor);
+					    "seek(%s) loop seek success cursor=%s\n", query.toString().c_str(), this->toString().c_str());
+					Future<Void> f = this->pushPage(entry.cursor);
 					co_await f;
 				} else {
-					self->valid = false;
+					this->valid = false;
 					debug_printf(
-					    "seek(%s) loop exit cmp=0 cursor=%s\n", query.toString().c_str(), self->toString().c_str());
+					    "seek(%s) loop exit cmp=0 cursor=%s\n", query.toString().c_str(), this->toString().c_str());
 					co_return 0;
 				}
 			}
 		}
 
-		Future<int> seek(RedwoodRecordRef query) { return path.empty() ? 0 : seek_impl(this, query); }
+		Future<int> seek(RedwoodRecordRef query) { return path.empty() ? 0 : seek_impl(query); }
 
-		Future<Void> seekGTE_impl(BTreeCursor* self, RedwoodRecordRef query) {
+		Future<Void> seekGTE(RedwoodRecordRef query) {
 			debug_printf("seekGTE(%s) start\n", query.toString().c_str());
-			int cmp = co_await self->seek(query);
-			if (cmp > 0 || (cmp == 0 && !self->isValid())) {
-				co_await self->moveNext();
+			int cmp = co_await this->seek(query);
+			if (cmp > 0 || (cmp == 0 && !this->isValid())) {
+				co_await this->moveNext();
 			}
 		}
 
-		Future<Void> seekGTE(RedwoodRecordRef query) { return seekGTE_impl(this, query); }
+		Future<Void> seekExactKeySlow(Key key, Future<Void> pageFuture) {
+			co_await pageFuture;
+			co_await seekExactKeyFromCurrent(key);
+		}
+
+		Future<Void> seekExactKeyFromCurrent(KeyRef key) {
+			RedwoodRecordRef query(key);
+			RedwoodRecordRef internalPageQuery = query.withMaxPageID();
+
+			while (true) {
+				auto& entry = path.back();
+				if (entry.btPage()->isLeaf()) {
+					valid = entry.cursor.seekGreaterThanOrEqual(query) && entry.cursor.get().key == query.key;
+					return Void();
+				}
+
+				if (!entry.cursor.seekLessThan(internalPageQuery) || !entry.cursor.get().value.present()) {
+					valid = false;
+					return Void();
+				}
+
+				Future<Void> pageFuture = pushPage(entry.cursor);
+				if (!pageFuture.isReady()) {
+					return seekExactKeySlow(Key(key), std::move(pageFuture));
+				}
+				if (pageFuture.isError()) {
+					return pageFuture.getError();
+				}
+			}
+		}
+
+		Future<Void> seekExactKey(KeyRef key) {
+			if (path.empty()) {
+				return Void();
+			}
+			path.resize(1);
+			return seekExactKeyFromCurrent(key);
+		}
 
 		// Start fetching sibling nodes in the forward or backward direction, stopping after recordLimit or byteLimit
 		void prefetch(KeyRef rangeEnd, bool directionForward, int recordLimit, int byteLimit) {
@@ -7506,22 +7964,20 @@ public:
 			}
 		}
 
-		Future<Void> seekLT_impl(BTreeCursor* self, RedwoodRecordRef query) {
+		Future<Void> seekLT(RedwoodRecordRef query) {
 			debug_printf("seekLT(%s) start\n", query.toString().c_str());
-			int cmp = co_await self->seek(query);
+			int cmp = co_await this->seek(query);
 			if (cmp <= 0) {
-				co_await self->movePrev();
+				co_await this->movePrev();
 			}
 		}
 
-		Future<Void> seekLT(RedwoodRecordRef query) { return seekLT_impl(this, query); }
-
-		Future<Void> move_impl(BTreeCursor* self, bool forward) {
+		Future<Void> move_impl(bool forward) {
 			// Try to the move cursor at the end of the path in the correct direction
-			debug_printf("move%s() start cursor=%s\n", forward ? "Next" : "Prev", self->toString().c_str());
+			debug_printf("move%s() start cursor=%s\n", forward ? "Next" : "Prev", this->toString().c_str());
 			while (1) {
-				debug_printf("move%s() first loop cursor=%s\n", forward ? "Next" : "Prev", self->toString().c_str());
-				auto& entry = self->path.back();
+				debug_printf("move%s() first loop cursor=%s\n", forward ? "Next" : "Prev", this->toString().c_str());
+				auto& entry = this->path.back();
 				bool success;
 				if (entry.cursor.valid()) {
 					success = forward ? entry.cursor.moveNext() : entry.cursor.movePrev();
@@ -7540,20 +7996,20 @@ public:
 					break;
 				}
 
-				if (self->path.size() == 1) {
-					self->valid = false;
-					debug_printf("move%s() exit cursor=%s\n", forward ? "Next" : "Prev", self->toString(1).c_str());
+				if (this->path.size() == 1) {
+					this->valid = false;
+					debug_printf("move%s() exit cursor=%s\n", forward ? "Next" : "Prev", this->toString(1).c_str());
 					co_return;
 				}
 
 				// Move to parent
-				self->path.pop_back();
+				this->path.pop_back();
 			}
 
 			// While not on a leaf page, move down to get to one.
 			while (1) {
-				debug_printf("move%s() second loop cursor=%s\n", forward ? "Next" : "Prev", self->toString().c_str());
-				auto& entry = self->path.back();
+				debug_printf("move%s() second loop cursor=%s\n", forward ? "Next" : "Prev", this->toString().c_str());
+				auto& entry = this->path.back();
 				if (entry.btPage()->isLeaf()) {
 					break;
 				}
@@ -7564,18 +8020,18 @@ public:
 					UNSTOPPABLE_ASSERT(entry.cursor.get().value.present());
 				}
 
-				co_await self->pushPage(entry.cursor);
-				auto& newEntry = self->path.back();
+				co_await this->pushPage(entry.cursor);
+				auto& newEntry = this->path.back();
 				UNSTOPPABLE_ASSERT(forward ? newEntry.cursor.moveFirst() : newEntry.cursor.moveLast());
 			}
 
-			self->valid = true;
+			this->valid = true;
 
-			debug_printf("move%s() exit cursor=%s\n", forward ? "Next" : "Prev", self->toString(1).c_str());
+			debug_printf("move%s() exit cursor=%s\n", forward ? "Next" : "Prev", this->toString(1).c_str());
 		}
 
-		Future<Void> moveNext() { return path.empty() ? Void() : move_impl(this, true); }
-		Future<Void> movePrev() { return path.empty() ? Void() : move_impl(this, false); }
+		Future<Void> moveNext() { return path.empty() ? Void() : move_impl(true); }
+		Future<Void> movePrev() { return path.empty() ? Void() : move_impl(false); }
 	};
 
 	Future<Void> initBTreeCursor(BTreeCursor* cursor,
@@ -7598,7 +8054,7 @@ public:
 			root = *snapshot->extra.getPtr<BTreeNodeLink>();
 		}
 
-		return cursor->init(this, reason, options, snapshot, root);
+		return cursor->init(this, reason, options, std::move(snapshot), root);
 	}
 };
 
@@ -7883,8 +8339,8 @@ public:
 		    &cur, self->m_tree->getLastCommittedVersion(), PagerEventReasons::PointRead, options);
 
 		++g_redwoodMetrics.metric.opGet;
-		co_await cur.seekGTE(key);
-		if (cur.isValid() && cur.get().key == key) {
+		co_await cur.seekExactKey(key);
+		if (cur.isValid()) {
 			// Return a Value whose arena depends on the source page arena
 			Value v;
 			v.arena().dependsOn(cur.back().page->getArena());
@@ -9545,18 +10001,8 @@ TEST_CASE("Lredwood/correctness/unit/deltaTree/IntIntPair") {
 			}
 			IntIntPair q = items[newPos];
 			++q.v;
-			if (old) {
-				if (useHint) {
-					// s.seekLessThanOrEqualOld(q, 0, &s, newPos - pos);
-				} else {
-					// s.seekLessThanOrEqualOld(q, 0, nullptr, 0);
-				}
-			} else {
-				if (useHint) {
-					// s.seekLessThanOrEqual(q, 0, &s, newPos - pos);
-				} else {
-					s2.seekLessThanOrEqual(q);
-				}
+			if (!old && !useHint) {
+				s2.seekLessThanOrEqual(q);
 			}
 			pos = newPos;
 		}
@@ -9769,65 +10215,460 @@ Future<Void> commitAndReportLoadProgress(VersionedBTree* btree,
 
 } // namespace
 
-TEST_CASE("/redwood/correctness/btreeCloseWithQueuedCommits") {
-	g_redwoodMetricsActor = Void();
-	g_redwoodMetrics.clear();
+static Future<Reference<ArenaPage>> neverCompletingPageRead(Reference<ArenaPage> page) {
+	co_await Future<Void>(Never());
+	co_return page;
+}
 
-	std::string file = "unittest_btree-queued-commit.redwood-v1";
+namespace ObjectCacheTest {
+
+struct CacheItem {
+	bool canEvict = true;
+	Promise<Void> safeToEvict;
+
+	bool evictable() const { return canEvict; }
+	Future<Void> onEvictable() const { return canEvict ? Future<Void>(Void()) : safeToEvict.getFuture(); }
+	Future<Void> cancel() const { return Void(); }
+};
+
+using Cache = ObjectCache<int, CacheItem>;
+using Evictor = Cache::Evictor;
+using Policy = Evictor::Policy;
+
+bool cached(Cache& cache, int index) {
+	// getIfExists() is the only lookup that leaves the eviction order alone
+	return cache.getIfExists(index) != nullptr;
+}
+
+// Fills a 4 page cache and hits every page maxFreq times, so each page is at the top of its counter.
+void fillAndHitAll(Cache& cache) {
+	for (int i = 1; i <= 4; ++i) {
+		cache.get(i, 10);
+	}
+	for (int hit = 0; hit < Evictor::maxFreq; ++hit) {
+		for (int i = 1; i <= 4; ++i) {
+			cache.get(i, 10);
+		}
+	}
+}
+
+} // namespace ObjectCacheTest
+
+// Hits bump a counter instead of moving the page, and each unit of counter buys one pass of the front of the order.
+TEST_CASE("/redwood/correctness/unit/pageCacheClock") {
+	using namespace ObjectCacheTest;
+
+	// A page hit twice outlives the pages inserted after it by one more round than a page hit once would.
+	{
+		Evictor evictor(30);
+		evictor.setPolicy(Policy::Clock, 128);
+		Cache cache(&evictor);
+		cache.get(1, 10);
+		cache.get(2, 10);
+		cache.get(3, 10);
+		cache.get(1, 10);
+		cache.get(1, 10);
+
+		cache.get(4, 10); // 1 passes once, then 2 goes
+		ASSERT(cached(cache, 1) && !cached(cache, 2) && cached(cache, 3) && cached(cache, 4));
+		cache.get(5, 10); // 3 goes
+		ASSERT(cached(cache, 1) && !cached(cache, 3) && cached(cache, 4) && cached(cache, 5));
+		cache.get(6, 10); // 1 passes a second time, then 4 goes
+		ASSERT(cached(cache, 1) && !cached(cache, 4) && cached(cache, 5) && cached(cache, 6));
+		cache.get(7, 10); // 5 goes
+		cache.get(8, 10); // 1 has no counter left, so it goes
+		ASSERT(!cached(cache, 1) && !cached(cache, 5));
+		ASSERT(cached(cache, 6) && cached(cache, 7) && cached(cache, 8));
+		ASSERT_EQ(evictor.getSizeUsed(), 30);
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+
+	// The counter saturates at maxFreq, so a page hit many times is not kept forever.
+	{
+		Evictor evictor(20);
+		evictor.setPolicy(Policy::Clock, 128);
+		Cache cache(&evictor);
+		cache.get(1, 10);
+		cache.get(2, 10);
+		for (int i = 0; i < 10; ++i) {
+			cache.get(1, 10);
+		}
+		for (int next = 3; next <= 5; ++next) {
+			cache.get(next, 10);
+			ASSERT(cached(cache, 1));
+		}
+		cache.get(6, 10);
+		ASSERT(!cached(cache, 1));
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+
+	// Probes and noHit accesses are not hits, so they earn no second chance.
+	{
+		Evictor evictor(20);
+		evictor.setPolicy(Policy::Clock, 128);
+		Cache cache(&evictor);
+		cache.get(1, 10);
+		cache.get(2, 10);
+		ASSERT(cache.getIfExists(1) != nullptr);
+		cache.get(1, 10, true);
+		cache.get(3, 10);
+		ASSERT(!cached(cache, 1) && cached(cache, 2) && cached(cache, 3));
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+
+	// A page the pager asked to evict next goes first even if it was hit, because it comes back with no counter.
+	{
+		Evictor evictor(30);
+		evictor.setPolicy(Policy::Clock, 128);
+		Cache cache(&evictor);
+		cache.get(1, 10);
+		cache.get(2, 10);
+		cache.get(3, 10);
+		cache.get(2, 10);
+		cache.get(2, 10);
+		cache.prioritizeEviction(2);
+		cache.flushPrioritizedEvictions();
+		cache.get(4, 10);
+		ASSERT(!cached(cache, 2) && cached(cache, 1) && cached(cache, 3) && cached(cache, 4));
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+
+	// An unevictable page with no counter rotates to the back and ends the call, as under Lru. One with a counter just
+	// passes.
+	{
+		Evictor evictor(20);
+		evictor.setPolicy(Policy::Clock, 128);
+		Cache cache(&evictor);
+		cache.get(1, 10).canEvict = false;
+		cache.get(2, 10);
+		evictor.sizeLimit = 10;
+		ASSERT_EQ(evictor.trim(0, 1), 0);
+		ASSERT_EQ(evictor.trim(0, 1), 1);
+		ASSERT(cached(cache, 1) && !cached(cache, 2));
+
+		evictor.sizeLimit = 20;
+		cache.get(3, 10); // order is now 1 (pinned), 3
+		cache.get(1, 10);
+		evictor.sizeLimit = 10;
+		ASSERT_EQ(evictor.trim(0, 1), 1);
+		ASSERT(cached(cache, 1) && !cached(cache, 3));
+		cache.get(1, 10).canEvict = true;
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+
+	// Switching policy keeps every page and the accounting.
+	{
+		Evictor evictor(30);
+		Cache cache(&evictor);
+		cache.get(1, 10);
+		cache.get(2, 10);
+		cache.get(3, 10);
+		cache.get(1, 10); // Lru moves 1 to the back
+		evictor.setPolicy(Policy::Clock, 128);
+		ASSERT(evictor.getPolicy() == Policy::Clock);
+		ASSERT_EQ(evictor.getSizeUsed(), 30);
+		ASSERT_EQ(evictor.getCountUsed(), 3);
+		cache.get(2, 10); // Clock only counts it
+		evictor.setPolicy(Policy::Lru, 0);
+		ASSERT(evictor.getPolicy() == Policy::Lru);
+		cache.get(4, 10); // order was 2, 3, 1, so 2 goes
+		ASSERT(!cached(cache, 2) && cached(cache, 1) && cached(cache, 3) && cached(cache, 4));
+		ASSERT_EQ(evictor.getSizeUsed(), 30);
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+}
+
+// With every page at the top of its counter, maxSecondChances decides how much of the order one trim() call walks.
+TEST_CASE("/redwood/correctness/unit/pageCacheClockMaxSecondChances") {
+	using namespace ObjectCacheTest;
+
+	// Unbounded, the front passes every page maxFreq times and then comes back round to the first.
+	{
+		Evictor evictor(40);
+		evictor.setPolicy(Policy::Clock, std::numeric_limits<uint32_t>::max());
+		Cache cache(&evictor);
+		fillAndHitAll(cache);
+		cache.get(5, 10);
+		ASSERT(!cached(cache, 1) && cached(cache, 2) && cached(cache, 3) && cached(cache, 4) && cached(cache, 5));
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+
+	// After two second chances the front is evicted whatever its counter says, and the next call starts over.
+	{
+		Evictor evictor(40);
+		evictor.setPolicy(Policy::Clock, 2);
+		Cache cache(&evictor);
+		fillAndHitAll(cache);
+		cache.get(5, 10);
+		ASSERT(cached(cache, 1) && cached(cache, 2) && !cached(cache, 3) && cached(cache, 4) && cached(cache, 5));
+		cache.get(6, 10);
+		ASSERT(cached(cache, 1) && !cached(cache, 2) && cached(cache, 4) && cached(cache, 5) && cached(cache, 6));
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+
+	// With no second chances at all it is FIFO.
+	{
+		Evictor evictor(40);
+		evictor.setPolicy(Policy::Clock, 0);
+		Cache cache(&evictor);
+		fillAndHitAll(cache);
+		cache.get(5, 10);
+		ASSERT(!cached(cache, 1) && cached(cache, 2) && cached(cache, 3) && cached(cache, 4) && cached(cache, 5));
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+
+	// Second chances do not use up attempts, so one attempt is enough to evict after any number of them.
+	{
+		Evictor evictor(40);
+		evictor.setPolicy(Policy::Clock, std::numeric_limits<uint32_t>::max());
+		Cache cache(&evictor);
+		fillAndHitAll(cache);
+		evictor.sizeLimit = 30;
+		ASSERT_EQ(evictor.trim(0, 1), 1);
+		ASSERT(!cached(cache, 1) && cached(cache, 2) && cached(cache, 3) && cached(cache, 4));
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+
+	// The bound is per call, not per eviction, so a call that must evict several pages forces the later ones.
+	{
+		Evictor evictor(40);
+		evictor.setPolicy(Policy::Clock, 2);
+		Cache cache(&evictor);
+		fillAndHitAll(cache);
+		evictor.sizeLimit = 10;
+		ASSERT_EQ(evictor.trim(0, 10), 3);
+		ASSERT(cached(cache, 2) && !cached(cache, 1) && !cached(cache, 3) && !cached(cache, 4));
+		ASSERT_EQ(evictor.getSizeUsed(), 10);
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+}
+
+// The policy is read from the knob wherever a pager is constructed, so a store opened directly (as in a tester or
+// kvstore benchmark, without a storage server) uses it too. Simulation randomizes the knob, so runs cover both values.
+TEST_CASE("/redwood/correctness/unit/pageCacheClockKnob") {
+	auto* evictor = DWALPager::PageCacheT::Evictor::getEvictor();
+	std::string const file = "unittest_page_cache_clock_knob.redwood-v1";
+	auto const knobPolicy = SERVER_KNOBS->REDWOOD_PAGE_CACHE_CLOCK ? DWALPager::PageCacheT::Evictor::Policy::Clock
+	                                                               : DWALPager::PageCacheT::Evictor::Policy::Lru;
+	auto const otherPolicy = knobPolicy == DWALPager::PageCacheT::Evictor::Policy::Clock
+	                             ? DWALPager::PageCacheT::Evictor::Policy::Lru
+	                             : DWALPager::PageCacheT::Evictor::Policy::Clock;
+
+	// Start from the other policy so the assert below fails if the pager doesn't apply the knob
+	evictor->setPolicy(otherPolicy, SERVER_KNOBS->REDWOOD_PAGE_CACHE_CLOCK_MAX_SECOND_CHANCES);
 	deleteFile(file);
+	IKeyValueStore* kvStore = keyValueStoreRedwoodV1(file, UID(), {}, FLOW_KNOBS->PAGE_CACHE_4K);
+	co_await kvStore->init();
+	ASSERT(evictor->getPolicy() == knobPolicy);
+	kvStore->set(KeyValueRef("key"_sr, "value"_sr));
+	co_await kvStore->commit();
+	Optional<Value> const v = co_await kvStore->readValue("key"_sr);
+	ASSERT(v.present() && v.get() == "value"_sr);
+	Future<Void> closed = kvStore->onClosed();
+	kvStore->dispose();
+	co_await closed;
+}
 
-	auto* btree = new VersionedBTree(new DWALPager(4096,
-	                                               SERVER_KNOBS->REDWOOD_DEFAULT_EXTENT_SIZE,
-	                                               file,
-	                                               FLOW_KNOBS->PAGE_CACHE_4K,
-	                                               0,
-	                                               SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
-	                                               false),
-	                                 file,
-	                                 UID(),
-	                                 {});
-	co_await btree->init();
+TEST_CASE("/redwood/correctness/unit/pageCacheResize") {
+	constexpr int blockSize = 4096;
+	for (bool prioritized : { false, true }) {
+		DWALPager::PageCacheT::Evictor evictor(int64_t{ 2 } * blockSize);
+		DWALPager::PageCacheT cache(&evictor);
+		auto* entry = &cache.get(1, blockSize);
+		entry->setReadFuture(makeReference<ArenaPage>(blockSize, blockSize));
+		entry->writeFuture = Void();
+		if (prioritized) {
+			cache.prioritizeEviction(1);
+		}
 
-	Version version = btree->getLastCommittedVersion();
-	btree->set(KeyValueRef("a"_sr, "first"_sr));
-	Future<Void> firstCommit = btree->commit(++version);
-	ASSERT(!firstCommit.isReady());
+		// Reusing a physical page ID can replace a cached page with a different block count.
+		for (int size : { 3 * blockSize, 2 * blockSize }) {
+			auto& resized = cache.get(1, size, true);
+			ASSERT(&resized == entry);
+			resized.setReadFuture(makeReference<ArenaPage>(size, size));
+			ASSERT_EQ(evictor.getSizeUsed(), resized.readFuture.get()->rawSize());
+		}
 
-	btree->set(KeyValueRef("b"_sr, "second"_sr));
-	Future<Void> secondCommit = btree->commit(++version);
-	ASSERT(!secondCommit.isReady());
+		cache.flushPrioritizedEvictions();
+		auto& next = cache.get(2, blockSize);
+		next.setReadFuture(makeReference<ArenaPage>(blockSize, blockSize));
+		next.writeFuture = Void();
+		ASSERT(cache.getIfExists(1) == nullptr);
+		ASSERT_EQ(evictor.getSizeUsed(), blockSize);
+		co_await cache.clear();
+		ASSERT(evictor.empty());
+	}
+}
 
-	// A storage server can retain both commit results while its KVS is being removed.
-	Future<Void> closedFuture = btree->onClosed();
-	btree->dispose();
-	co_await closedFuture;
-	ASSERT(firstCommit.isReady() && firstCommit.isError() &&
-	       firstCommit.getError().code() == error_code_actor_cancelled);
-	ASSERT(secondCommit.isReady() && secondCommit.isError() &&
-	       secondCommit.getError().code() == error_code_actor_cancelled);
-	co_await delay(FLOW_KNOBS->NON_DURABLE_MAX_WRITE_DELAY + FLOW_KNOBS->MAX_PRIOR_MODIFICATION_DELAY + 1.0);
-	ASSERT(DWALPager::PageCacheT::Evictor::getEvictor()->empty());
+TEST_CASE("/redwood/correctness/unit/readOnlyPageFuture") {
+	const StringRef expectedPageContents = "retained page contents"_sr;
+	Future<Reference<const ArenaPage>> survivingRead;
+	{
+		DWALPager::PageCacheEntry entry;
+		auto firstPage = makeReference<ArenaPage>(4096, 4096);
+		ArenaPage* firstPagePtr = firstPage.getPtr();
+		entry.setReadFuture(firstPage);
 
-	// A replacement pager shares the process-global evictor and must not see entries from the disposed pager.
-	btree = new VersionedBTree(new DWALPager(4096,
-	                                         SERVER_KNOBS->REDWOOD_DEFAULT_EXTENT_SIZE,
-	                                         file,
-	                                         FLOW_KNOBS->PAGE_CACHE_4K,
-	                                         0,
-	                                         SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
-	                                         false),
-	                           file,
-	                           UID(),
-	                           {});
-	co_await btree->init();
-	version = btree->getLastCommittedVersion();
-	btree->set(KeyValueRef("c"_sr, "replacement"_sr));
-	co_await btree->commit(++version);
-	closedFuture = btree->onClosed();
-	btree->dispose();
-	co_await closedFuture;
-	co_await delay(0);
-	ASSERT(DWALPager::PageCacheT::Evictor::getEvictor()->empty());
+		Future<Reference<const ArenaPage>> firstRead = entry.getReadFuture<true>();
+		ASSERT(firstRead.isReady() && !firstRead.isError());
+		ASSERT(firstRead.get().getPtr() == firstPagePtr);
+		ASSERT(firstRead == entry.getReadFuture<true>());
+		ASSERT(entry.getReadFuture<false>().get().getPtr() == firstPagePtr);
+
+		auto updatedPage = makeReference<ArenaPage>(4096, 4096);
+		updatedPage->init(EncodingType::XXHash64, PageType::BTreeNode, 1);
+		memcpy(updatedPage->mutateData(), expectedPageContents.begin(), expectedPageContents.size());
+		ArenaPage* updatedPagePtr = updatedPage.getPtr();
+		entry.setReadFuture(updatedPage);
+		Future<Reference<const ArenaPage>> updatedRead = entry.getReadFuture<true>();
+		ASSERT(updatedRead.isReady() && updatedRead.get().getPtr() == updatedPagePtr);
+		ASSERT(firstRead.get().getPtr() == firstPagePtr);
+
+		Promise<Reference<ArenaPage>> pendingPromise;
+		entry.setReadFuture(pendingPromise.getFuture());
+		Future<Reference<const ArenaPage>> pendingRead = entry.getReadFuture<true>();
+		Future<Reference<const ArenaPage>> secondPendingRead = entry.getReadFuture<true>();
+		ASSERT(!pendingRead.isReady());
+		ASSERT(!secondPendingRead.isReady());
+		pendingRead.cancel();
+		ASSERT(pendingRead.isReady() && pendingRead.isError());
+		ASSERT_EQ(pendingRead.getError().code(), error_code_actor_cancelled);
+		ASSERT(!secondPendingRead.isReady());
+		auto pendingPage = makeReference<ArenaPage>(4096, 4096);
+		ArenaPage* pendingPagePtr = pendingPage.getPtr();
+		pendingPromise.send(pendingPage);
+		ASSERT(secondPendingRead.isReady() && !secondPendingRead.isError());
+		ASSERT(secondPendingRead.get().getPtr() == pendingPagePtr);
+		Future<Reference<const ArenaPage>> cachedRead = entry.getReadFuture<true>();
+		ASSERT(cachedRead.isReady() && !cachedRead.isError());
+		ASSERT(cachedRead.get().getPtr() == pendingPagePtr);
+		ASSERT(cachedRead == entry.getReadFuture<true>());
+
+		Promise<Reference<ArenaPage>> errorPromise;
+		entry.setReadFuture(errorPromise.getFuture());
+		Future<Reference<const ArenaPage>> pendingError = entry.getReadFuture<true>();
+		ASSERT(!pendingError.isReady());
+		errorPromise.sendError(io_error());
+		ASSERT(pendingError.isReady() && pendingError.isError());
+		ASSERT(pendingError.getError().code() == error_code_io_error);
+
+		entry.setReadFuture(io_error());
+		Future<Reference<const ArenaPage>> readyError = entry.getReadFuture<true>();
+		ASSERT(readyError.isReady() && readyError.isError());
+		ASSERT(readyError.getError().code() == error_code_io_error);
+		ASSERT(readyError == entry.getReadFuture<true>());
+
+		entry.setReadFuture(neverCompletingPageRead(makeReference<ArenaPage>(4096, 4096)));
+		Future<Reference<const ArenaPage>> cancelledRead = entry.getReadFuture<true>();
+		ASSERT(!cancelledRead.isReady());
+		entry.cancel();
+		ASSERT(cancelledRead.isReady() && cancelledRead.isError());
+		ASSERT(cancelledRead.getError().code() == error_code_actor_cancelled);
+
+		entry.setReadFuture(updatedPage);
+		survivingRead = entry.getReadFuture<true>();
+		updatedPage.clear();
+	}
+	ASSERT(survivingRead.isReady() && !survivingRead.isError());
+	ASSERT_EQ(survivingRead.get()->dataAsStringRef().substr(0, expectedPageContents.size()), expectedPageContents);
+
+	return Void();
+}
+
+namespace {
+DWALPager* newFIFOQueueTestPager(const std::string& fileName) {
+	return new DWALPager(SERVER_KNOBS->REDWOOD_DEFAULT_PAGE_SIZE,
+	                     SERVER_KNOBS->REDWOOD_DEFAULT_EXTENT_SIZE,
+	                     fileName,
+	                     1000000,
+	                     1e16,
+	                     SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
+	                     false);
+}
+
+// Closes the pager and recovers the queue from the last commit. A reopened pager starts with an empty page cache, so
+// reading the queue back has to wait for IO.
+Future<Void> reopenFIFOQueueTestPager(DWALPager** pager, FIFOQueue<LogicalPageID>* q, std::string fileName) {
+	q->cancel();
+	Future<Void> closed = (*pager)->onClosed();
+	(*pager)->close();
+	co_await closed;
+	*pager = newFIFOQueueTestPager(fileName);
+	co_await (*pager)->init();
+	q->recover(
+	    *pager,
+	    ObjectReader::fromStringRef<FIFOQueue<LogicalPageID>::QueueState>((*pager)->getCommitRecord(), Unversioned()),
+	    "q");
+}
+} // namespace
+
+// Operations on a FIFOQueue cursor that wait for IO are serialized by a lock. Cancelling the operation that holds it,
+// or one that is still queued for it, must not leave the later operations waiting forever.
+TEST_CASE("/redwood/correctness/unit/FIFOQueueCancelledPop") {
+	using QueueT = FIFOQueue<LogicalPageID>;
+	const std::string fileName = "unittest-fifoqueue-cancelled-pop.redwood-v1";
+	const int numEntries = 100000;
+	deleteFile(fileName);
+
+	DWALPager* pager = newFIFOQueueTestPager(fileName);
+	co_await pager->init();
+	QueueT q;
+	q.create(pager, pager->newLastPageID(), "CancelledPopQueue", pager->newLastQueueID(), false);
+	for (int i = 0; i < numEntries; ++i) {
+		q.pushBack(i);
+		if (i % 100 == 99) {
+			co_await yield();
+		}
+	}
+	co_await q.flush();
+	co_await pager->commit(pager->getLastCommittedVersion() + 1, ObjectWriter::toValue(q.getState(), Unversioned()));
+
+	// The first operation takes the lock and waits for the first page. Cancelling it must release the lock.
+	co_await reopenFIFOQueueTestPager(&pager, &q, fileName);
+	Future<Optional<LogicalPageID>> holder = q.pop();
+	holder.cancel();
+	Optional<LogicalPageID> x = co_await timeoutError(q.pop(), 30.0);
+	ASSERT(x.present() && x.get() == 0);
+
+	// Cancel a pop that is queued behind the lock holder. The pops queued behind it must still complete, in order.
+	co_await reopenFIFOQueueTestPager(&pager, &q, fileName);
+	Future<Optional<LogicalPageID>> first = q.pop();
+	Future<Optional<LogicalPageID>> cancelled = q.pop();
+	Future<Void> cancelledNotBusy = q.notBusy();
+	Future<Optional<LogicalPageID>> second = q.pop();
+	Future<Optional<LogicalPageID>> third = q.pop();
+	ASSERT(!first.isReady());
+	cancelled.cancel();
+	cancelledNotBusy.cancel();
+	std::vector<Future<Optional<LogicalPageID>>> pops = { first, second, third };
+	co_await timeoutError(waitForAll(pops), 30.0);
+	ASSERT(first.get().present() && first.get().get() == 0);
+	ASSERT(second.get().present() && second.get().get() == 1);
+	ASSERT(third.get().present() && third.get().get() == 2);
+
+	int remaining = 0;
+	while ((co_await timeoutError(q.pop(), 30.0)).present()) {
+		++remaining;
+	}
+	ASSERT_EQ(remaining, numEntries - 3);
+	ASSERT(!q.isBusy());
+
+	q.cancel();
+	Future<Void> closed = pager->onClosed();
+	pager->close();
+	co_await closed;
+	deleteFile(fileName);
 }
 
 TEST_CASE("Lredwood/correctness/forwardErrorCancellationReleasesInput") {
@@ -9863,6 +10704,162 @@ TEST_CASE("Lredwood/correctness/forwardErrorReentrantCancellation") {
 	ASSERT(watcher.isReady() && !watcher.isError());
 	ASSERT(forwarded.isReady() && forwarded.isError());
 	return Void();
+}
+
+Future<Void> checkExactKey(VersionedBTree* btree, std::string key, Optional<std::string> expectedValue) {
+	VersionedBTree::BTreeCursor cursor;
+	co_await btree->initBTreeCursor(&cursor, btree->getLastCommittedVersion(), PagerEventReasons::PointRead);
+	co_await cursor.seekExactKey(StringRef(key));
+	ASSERT_EQ(cursor.isValid(), expectedValue.present());
+	if (expectedValue.present()) {
+		ASSERT_EQ(cursor.get().key, StringRef(key));
+		ASSERT(cursor.get().value.present());
+		ASSERT_EQ(cursor.get().value.get(), StringRef(expectedValue.get()));
+		ASSERT(!cursor.inRoot());
+	}
+	co_return;
+}
+
+Future<Void> checkExactKVStoreKey(IKeyValueStore* kvStore, std::string key, Optional<std::string> expectedValue) {
+	Optional<Value> value = co_await kvStore->readValue(StringRef(key));
+	ASSERT_EQ(value.present(), expectedValue.present());
+	if (expectedValue.present()) {
+		ASSERT_EQ(value.get(), StringRef(expectedValue.get()));
+	}
+	co_return;
+}
+
+TEST_CASE("Lredwood/correctness/seekExactKey") {
+	g_redwoodMetricsActor = Void();
+	g_redwoodMetrics.clear();
+
+	std::string file = "unittest_btree-seek-exact.redwood-v1";
+	deleteFile(file);
+
+	auto* btree = new VersionedBTree(new DWALPager(250,
+	                                               SERVER_KNOBS->REDWOOD_DEFAULT_EXTENT_SIZE,
+	                                               file,
+	                                               FLOW_KNOBS->PAGE_CACHE_4K,
+	                                               0,
+	                                               SERVER_KNOBS->REDWOOD_EXTENT_CONCURRENT_READS,
+	                                               false),
+	                                 file,
+	                                 UID(),
+	                                 {});
+	co_await btree->init();
+
+	for (int i = 0; i < 80; ++i) {
+		std::string key = format("key-%04d-%s", i * 2, std::string(64, 'k').c_str());
+		std::string value = i == 30 ? std::string() : format("value-%04d-%s", i, std::string(64, 'v').c_str());
+		btree->set(KeyValueRef(StringRef(key), StringRef(value)));
+	}
+	Version version = btree->getLastCommittedVersion();
+	co_await btree->commit(++version);
+
+	int checkIndex = 0;
+	for (; checkIndex < 80; ++checkIndex) {
+		co_await checkExactKey(btree,
+		                       format("key-%04d-%s", checkIndex * 2, std::string(64, 'k').c_str()),
+		                       checkIndex == 30 ? std::string()
+		                                        : format("value-%04d-%s", checkIndex, std::string(64, 'v').c_str()));
+		co_await checkExactKey(
+		    btree, format("key-%04d-%s", checkIndex * 2 + 1, std::string(64, 'k').c_str()), Optional<std::string>());
+	}
+	co_await checkExactKey(btree, "before-all-keys", Optional<std::string>());
+	co_await checkExactKey(btree, "z-after-all-keys", Optional<std::string>());
+
+	Key clearedKey = StringRef(format("key-%04d-%s", 80, std::string(64, 'k').c_str()));
+	btree->clear(singleKeyRange(clearedKey));
+	co_await btree->commit(++version);
+	co_await checkExactKey(btree, clearedKey.toString(), Optional<std::string>());
+
+	Future<Void> closed = btree->onClosed();
+	btree->dispose();
+	co_await closed;
+	co_await delay(0);
+	ASSERT(DWALPager::PageCacheT::Evictor::getEvictor()->empty());
+
+	std::string kvFile = "unittest_kvstore-seek-exact.redwood-v1";
+	deleteFile(kvFile);
+	IKeyValueStore* kvStore = keyValueStoreRedwoodV1(kvFile, UID(), {}, 65536);
+	co_await kvStore->init();
+	for (int i = 0; i < 160; ++i) {
+		std::string key = format("present-%04d-%s", i * 2, std::string(64, 'k').c_str());
+		std::string value = i == 30 ? std::string() : format("value-%04d-%s", i, std::string(512, 'v').c_str());
+		kvStore->set(KeyValueRef(StringRef(key), StringRef(value)));
+	}
+	Key largeKey = "zz-large-value"_sr;
+	Value largeValue = StringRef(std::string(32768, 'v'));
+	kvStore->set(KeyValueRef(largeKey, largeValue));
+	co_await kvStore->commit();
+
+	int kvIndex = 0;
+	for (; kvIndex < 160; ++kvIndex) {
+		co_await checkExactKVStoreKey(kvStore,
+		                              format("present-%04d-%s", kvIndex * 2, std::string(64, 'k').c_str()),
+		                              kvIndex == 30 ? std::string()
+		                                            : format("value-%04d-%s", kvIndex, std::string(512, 'v').c_str()));
+		co_await checkExactKVStoreKey(
+		    kvStore, format("present-%04d-%s", kvIndex * 2 + 1, std::string(64, 'k').c_str()), Optional<std::string>());
+	}
+	co_await checkExactKVStoreKey(kvStore, "before-all-keys", Optional<std::string>());
+	co_await checkExactKVStoreKey(kvStore, "z-after-all-keys", Optional<std::string>());
+	co_await checkExactKVStoreKey(kvStore, largeKey.toString(), largeValue.toString());
+
+	Key clearBegin = StringRef(format("present-%04d-%s", 80, std::string(64, 'k').c_str()));
+	Key clearEnd = StringRef(format("present-%04d-%s", 240, std::string(64, 'k').c_str()));
+	kvStore->clear(KeyRangeRef(clearBegin, clearEnd));
+	co_await kvStore->commit();
+	int clearedIndex = 40;
+	for (; clearedIndex < 120; ++clearedIndex) {
+		co_await checkExactKVStoreKey(kvStore,
+		                              format("present-%04d-%s", clearedIndex * 2, std::string(64, 'k').c_str()),
+		                              Optional<std::string>());
+	}
+	co_await checkExactKVStoreKey(kvStore,
+	                              format("present-%04d-%s", 78, std::string(64, 'k').c_str()),
+	                              format("value-%04d-%s", 39, std::string(512, 'v').c_str()));
+	co_await checkExactKVStoreKey(kvStore,
+	                              format("present-%04d-%s", 240, std::string(64, 'k').c_str()),
+	                              format("value-%04d-%s", 120, std::string(512, 'v').c_str()));
+
+	kvStore->set(KeyValueRef(clearBegin, "reinserted"_sr));
+	co_await kvStore->commit();
+	co_await checkExactKVStoreKey(kvStore, clearBegin.toString(), std::string("reinserted"));
+
+	Key retainedKey = StringRef(format("present-%04d-%s", 20, std::string(64, 'k').c_str()));
+	Key retainedTailKey = StringRef(format("present-%04d-%s", 300, std::string(64, 'k').c_str()));
+	Key emptyKey = StringRef(format("present-%04d-%s", 60, std::string(64, 'k').c_str()));
+	Optional<Value> retainedValue = co_await kvStore->readValue(retainedKey);
+	Optional<Value> retainedTailValue = co_await kvStore->readValue(retainedTailKey);
+	Optional<Value> emptyValue = co_await kvStore->readValue(emptyKey);
+	ASSERT_EQ(retainedValue, Optional<Value>(StringRef(format("value-%04d-%s", 10, std::string(512, 'v').c_str()))));
+	ASSERT_EQ(retainedTailValue,
+	          Optional<Value>(StringRef(format("value-%04d-%s", 150, std::string(512, 'v').c_str()))));
+	ASSERT_EQ(emptyValue, Optional<Value>(""_sr));
+
+	Future<Void> kvClosed = kvStore->onClosed();
+	kvStore->close();
+	co_await kvClosed;
+	ASSERT_EQ(retainedValue, Optional<Value>(StringRef(format("value-%04d-%s", 10, std::string(512, 'v').c_str()))));
+	ASSERT_EQ(retainedTailValue,
+	          Optional<Value>(StringRef(format("value-%04d-%s", 150, std::string(512, 'v').c_str()))));
+	ASSERT_EQ(emptyValue, Optional<Value>(""_sr));
+
+	// Keep the large leaf, its ancestors, and pager metadata cached even with buggified page sizes.
+	// The earlier reads exercise eviction with a small cache; this phase requires a cache hit.
+	kvStore = keyValueStoreRedwoodV1(kvFile, UID(), {}, FLOW_KNOBS->PAGE_CACHE_4K);
+	co_await kvStore->init();
+	unsigned int cacheHitsBefore = g_redwoodMetrics.metric.pagerCacheHit;
+	co_await checkExactKVStoreKey(kvStore, largeKey.toString(), largeValue.toString());
+	co_await checkExactKVStoreKey(kvStore, largeKey.toString(), largeValue.toString());
+	ASSERT(g_redwoodMetrics.metric.pagerCacheHit > cacheHitsBefore);
+
+	Future<Void> reopenedClosed = kvStore->onClosed();
+	kvStore->dispose();
+	co_await reopenedClosed;
+
+	co_return;
 }
 
 TEST_CASE("Lredwood/correctness/btree") {
@@ -9974,13 +10971,27 @@ TEST_CASE("Lredwood/correctness/btree") {
 	printf("Deleting existing test data...\n");
 	deleteFile(file);
 
+	// Run under either page cache policy so the clock sees the pager's real access patterns, not only the ones the knob
+	// happens to select in simulation. Pagers set the process-wide policy from the knob, so reapply it after each one.
+	bool const clockPageCache = deterministicRandom()->coinflip();
+	int const clockMaxSecondChances = deterministicRandom()->randomInt(0, 200);
+	auto const applyPageCachePolicy = [=]() {
+		DWALPager::PageCacheT::Evictor::getEvictor()->setPolicy(clockPageCache
+		                                                            ? DWALPager::PageCacheT::Evictor::Policy::Clock
+		                                                            : DWALPager::PageCacheT::Evictor::Policy::Lru,
+		                                                        clockMaxSecondChances);
+	};
+	printf("pageCachePolicy: %s\n", clockPageCache ? "clock" : "lru");
+
 	printf("Initializing...\n");
 	pager = new DWALPager(
 	    pageSize, extentSize, file, pageCacheBytes, remapCleanupWindowBytes, concurrentExtentReads, pagerMemoryOnly);
+	applyPageCachePolicy();
 
-	auto* btree = new VersionedBTree(pager, file, UID(), /*ServerDBInfo blah */ {});
+	auto* btree = new VersionedBTree(pager, file, UID(), /*db=*/{});
 	co_await btree->init();
 
+	// Null outside of simulation, such as when run with -r unittests
 	DecodeBoundaryVerifier* pBoundaries = DecodeBoundaryVerifier::getVerifier(file);
 	std::map<std::pair<std::string, Version>, Optional<std::string>> written;
 	int64_t totalRecordsRead = 0;
@@ -10050,7 +11061,7 @@ TEST_CASE("Lredwood/correctness/btree") {
 					end = *i;
 			}
 
-			if (!pBoundaries->boundarySamples.empty() &&
+			if (pBoundaries && !pBoundaries->boundarySamples.empty() &&
 			    deterministicRandom()->random01() < clearKnownNodeBoundaryProbability) {
 				start = pBoundaries->getSample();
 
@@ -10060,7 +11071,7 @@ TEST_CASE("Lredwood/correctness/btree") {
 				}
 			}
 
-			if (!pBoundaries->boundarySamples.empty() &&
+			if (pBoundaries && !pBoundaries->boundarySamples.empty() &&
 			    deterministicRandom()->random01() < clearKnownNodeBoundaryProbability) {
 				end = pBoundaries->getSample();
 			}
@@ -10214,8 +11225,9 @@ TEST_CASE("Lredwood/correctness/btree") {
 				printf("Reopening btree from disk.\n");
 				IPager2* pager = new DWALPager(
 				    pageSize, extentSize, file, pageCacheBytes, remapCleanupWindowBytes, concurrentExtentReads, false);
+				applyPageCachePolicy();
 
-				btree = new VersionedBTree(pager, file, UID(), /* something blah = */ {});
+				btree = new VersionedBTree(pager, file, UID(), /*db=*/{});
 
 				co_await btree->init();
 
@@ -10265,7 +11277,8 @@ TEST_CASE("Lredwood/correctness/btree") {
 		                                         pagerMemoryOnly),
 		                           file,
 		                           UID(),
-		                           /* blah = */ {});
+		                           /*db=*/{});
+		applyPageCachePolicy();
 
 		co_await btree->init();
 	}
@@ -10405,7 +11418,7 @@ TEST_CASE(":/redwood/performance/extentQueue") {
 	if (reload) {
 		pager = new DWALPager(
 		    pageSize, extentSize, fileName, cacheSizeBytes, remapCleanupWindowBytes, concurrentExtentReads, false);
-		co_await success(pager->init());
+		co_await pager->init();
 
 		LogicalPageID extID = pager->newLastExtentID();
 		m_extentQueue.create(pager, extID, "ExtentQueue", pager->newLastQueueID(), true);
@@ -10455,7 +11468,7 @@ TEST_CASE(":/redwood/performance/extentQueue") {
 	printf("Reopening pager file from disk.\n");
 	pager = new DWALPager(
 	    pageSize, extentSize, fileName, cacheSizeBytes, remapCleanupWindowBytes, concurrentExtentReads, false);
-	co_await success(pager->init());
+	co_await pager->init();
 
 	printf("Starting ExtentQueue FastPath Recovery from Disk.\n");
 
@@ -10736,7 +11749,7 @@ struct KVSource {
 	// TODO there is probably a better way to do this
 	Prefix extraRangePrefix;
 
-	explicit(false) KVSource(const std::vector<PrefixSegment>& desc, int numPrefixes = 0) : desc(desc) {
+	explicit KVSource(const std::vector<PrefixSegment>& desc, int numPrefixes = 0) : desc(desc) {
 		if (numPrefixes == 0) {
 			numPrefixes = 1;
 			for (auto& p : desc) {
@@ -10884,7 +11897,10 @@ Future<Void> prefixClusteredInsert(IKeyValueStore* kvs,
 	int64_t kvBytesTotal = 0;
 	int records = 0;
 	Future<Void> commit = Void();
-	std::string value = deterministicRandom()->randomAlphaNumeric(1e6);
+	{
+		// Preserve the benchmark's random sequence and release the string before suspension.
+		[[maybe_unused]] const auto value = deterministicRandom()->randomAlphaNumeric(1e6);
+	}
 
 	co_await kvs->init();
 
@@ -10967,7 +11983,10 @@ Future<Void> sequentialInsert(IKeyValueStore* kvs, int prefixLen, int valueSize,
 	int64_t kvBytesTotal = 0;
 	int records = 0;
 	Future<Void> commit = Void();
-	std::string value = deterministicRandom()->randomAlphaNumeric(1e6);
+	{
+		// Preserve the benchmark's random sequence and release the string before suspension.
+		[[maybe_unused]] const auto value = deterministicRandom()->randomAlphaNumeric(1e6);
+	}
 
 	co_await kvs->init();
 
@@ -11171,7 +12190,7 @@ TEST_CASE(":/redwood/performance/histograms") {
 	std::vector<Reference<Histogram>> histograms;
 	for (int i = 0; i < 33; i++) {
 		std::string levelString = "L" + std::to_string(i);
-		histograms.push_back(Histogram::getHistogram("histogramTest"_sr, "levelString"_sr, Histogram::Unit::bytes));
+		histograms.push_back(Histogram::getHistogram("histogramTest"_sr, levelString, Histogram::Unit::bytes));
 	}
 	for (int i = 0; i < 33; i++) {
 		for (int j = 0; j < 32; j++) {
